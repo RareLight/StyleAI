@@ -3,6 +3,7 @@
 import json
 import pytest
 from core.migrations import run_migrations
+from routes import training as training_route
 from services import operations, source_embeddings
 from styleai_server import app
 
@@ -349,7 +350,9 @@ def test_batch_reuses_complete_existing_training_evidence_without_raw_extraction
 
 
 def test_batch_can_defer_policy_rebuild_until_all_chunks_are_saved(client, mocker):
-    mocker.patch("routes.training.training_service.add_training_example")
+    mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     mocker.patch("routes.training.training_service.get_training_count", return_value=1)
     rebuild = mocker.patch(
         "services.policy_runtime.request_rebuild",
@@ -371,7 +374,9 @@ def test_batch_can_defer_policy_rebuild_until_all_chunks_are_saved(client, mocke
 
 
 def test_batch_surfaces_policy_rebuild_failure(client, mocker):
-    mocker.patch("routes.training.training_service.add_training_example")
+    mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     mocker.patch("routes.training.training_service.get_training_count", return_value=1)
     mocker.patch(
         "services.policy_runtime.request_rebuild",
@@ -392,7 +397,9 @@ def test_batch_surfaces_policy_rebuild_failure(client, mocker):
 def test_batch_updates_predeclared_training_job_item(
     client, mocker, training_operation_db
 ):
-    mocker.patch("routes.training.training_service.add_training_example")
+    mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     mocker.patch("routes.training.training_service.get_training_count", return_value=1)
     publish_states = mocker.spy(operations, "set_item_states")
     job, _ = operations.create_job(
@@ -424,7 +431,9 @@ def test_batch_updates_predeclared_training_job_item(
 def test_batch_rejects_photo_not_predeclared_by_training_job(
     client, mocker, training_operation_db
 ):
-    add_example = mocker.patch("routes.training.training_service.add_training_example")
+    add_example = mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     job, _ = operations.create_job(
         training_operation_db, kind="training", item_ids=["p1"]
     )
@@ -446,7 +455,9 @@ def test_batch_rejects_photo_not_predeclared_by_training_job(
 def test_batch_honors_training_job_cancel_before_work(
     client, mocker, training_operation_db
 ):
-    add_example = mocker.patch("routes.training.training_service.add_training_example")
+    add_example = mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     job, _ = operations.create_job(
         training_operation_db, kind="training", item_ids=["p1"]
     )
@@ -468,7 +479,9 @@ def test_batch_honors_training_job_cancel_before_work(
 def test_retried_training_chunk_skips_already_succeeded_item(
     client, mocker, training_operation_db
 ):
-    add_example = mocker.patch("routes.training.training_service.add_training_example")
+    write = mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
     mocker.patch("routes.training.training_service.get_training_count", return_value=1)
     job, _ = operations.create_job(
         training_operation_db, kind="training", item_ids=["p1", "p2"]
@@ -490,8 +503,111 @@ def test_retried_training_chunk_skips_already_succeeded_item(
     assert response.status_code == 200
     results = response.get_json()["results"]["results"]
     assert results[0]["warning"] == "Already completed in this operation"
-    assert add_example.call_count == 1
-    assert add_example.call_args.kwargs["photo_id"] == "p2"
+    write.assert_called_once()
+    records = write.call_args.args[0]
+    assert [record.photo_id for record in records] == ["p2"]
+
+
+def test_retried_training_chunk_writes_only_unfinished_items(
+    client, mocker, training_operation_db
+):
+    resolve = training_route._resolve_training_sources_batch
+    write = mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
+    mocker.patch("routes.training.training_service.get_training_count", return_value=1)
+    job, _ = operations.create_job(
+        training_operation_db, kind="training", item_ids=["p1", "p2", "p3"]
+    )
+    operations.set_item_state(training_operation_db, job["job_id"], "p1", "succeeded")
+    operations.set_item_state(
+        training_operation_db, job["job_id"], "p2", "failed", error="original-failure"
+    )
+
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "job_id": job["job_id"],
+            "examples": [
+                {"photo_id": "p1", "develop_settings": {}},
+                {"photo_id": "p2", "develop_settings": {}},
+                {"photo_id": "p3", "develop_settings": {}},
+            ],
+            "rebuild_policies": False,
+        },
+    )
+
+    assert response.status_code == 200
+    results = response.get_json()["results"]["results"]
+    assert [result["photo_id"] for result in results] == ["p1", "p2", "p3"]
+    assert results[0]["warning"] == "Already completed in this operation"
+    assert results[1]["error"] == "Operation item is already failed"
+    assert results[2]["status"] == "ok"
+    write.assert_called_once()
+    records = write.call_args.args[0]
+    assert [record.photo_id for record in records] == ["p3"]
+    assert [item[0] for item in resolve.call_args.args[0]] == ["p3"]
+    resolve.assert_called_once()
+
+    stored = {
+        item["item_id"]: item
+        for item in operations.get_job(training_operation_db, job["job_id"])["items"]
+    }
+    assert stored["p1"]["state"] == "succeeded"
+    assert stored["p2"]["state"] == "failed"
+    assert stored["p2"]["error"] == "original-failure"
+    assert stored["p3"]["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("failure_phase", ["prepare", "write"])
+def test_batch_failure_containing_skipped_is_not_a_skip(
+    client, mocker, training_operation_db, failure_phase
+):
+    error = ValueError("Skipped due to invalid data")
+    write = mocker.patch(
+        "routes.training.training_service.write_training_records", return_value={}
+    )
+    if failure_phase == "write":
+        write.return_value = {"bad": error}
+    else:
+        prepare = training_route.training_service.prepare_training_record
+
+        def prepare_one(*args, **kwargs):
+            if kwargs["photo_id"] == "bad":
+                raise error
+            return prepare(*args, **kwargs)
+
+        mocker.patch.object(
+            training_route.training_service,
+            "prepare_training_record",
+            side_effect=prepare_one,
+        )
+    mocker.patch("routes.training.training_service.get_training_count", return_value=1)
+    job, _ = operations.create_job(
+        training_operation_db, kind="training", item_ids=["bad", "good"]
+    )
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "job_id": job["job_id"],
+            "examples": [
+                {"photo_id": "bad", "develop_settings": {}},
+                {"photo_id": "good", "develop_settings": {}},
+            ],
+            "rebuild_policies": False,
+        },
+    )
+    assert response.status_code == 200
+    results = response.get_json()["results"]["results"]
+    assert results == [
+        {"photo_id": "bad", "status": "error", "error": str(error)},
+        {"photo_id": "good", "status": "ok"},
+    ]
+    items = {
+        item["item_id"]: item["state"]
+        for item in operations.get_job(training_operation_db, job["job_id"])["items"]
+    }
+    assert items == {"bad": "failed", "good": "succeeded"}
 
 
 def test_delete_training_clears_examples_and_derived_policies(client, mocker):

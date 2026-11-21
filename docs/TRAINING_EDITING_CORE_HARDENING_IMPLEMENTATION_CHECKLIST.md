@@ -92,7 +92,11 @@ activation, and recovery contracts completed here.
 - [x] Reuse a fully compatible canonical source embedding before recomputing.
 - [x] Batch remaining neutral-source decode and SigLIP2 inference according to
   the pressure-aware GPU batch recommendation.
-- [ ] Batch Chroma upserts without unbounded in-memory accumulation.
+- [x] Batch Chroma upserts without unbounded in-memory accumulation.
+  `/training/add-batch` now writes bounded groups of at most
+  `TRAINING_WRITE_BATCH_SIZE` records per catalog_write window with single-row
+  failure isolation. Existing examples and policies do not need to be rebuilt
+  or resubmitted.
 - [x] Remove histogram-signature, histogram-distance, and dominant-color
   training code, metadata fields, tests, and documentation references.
 - [x] Retain only source exposure metrics that are consumed by production

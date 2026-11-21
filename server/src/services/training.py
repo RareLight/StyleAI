@@ -13,6 +13,7 @@ authoritative readiness contract for the editing-policy UI.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -21,9 +22,23 @@ import numpy as np
 from config import logger
 
 try:
-    from chromadb.errors import InternalError as _ChromaInternalError
+    from chromadb.errors import (
+        InternalError as _ChromaInternalError,
+        InvalidArgumentError as _ChromaInvalidArgumentError,
+        InvalidDimensionException as _ChromaInvalidDimensionException,
+    )
 except Exception:
     _ChromaInternalError = Exception
+    _ChromaInvalidArgumentError = ValueError
+    _ChromaInvalidDimensionException = ValueError
+
+# A bulk upsert raising one of these may be a single bad row rather than a
+# systemic failure, so the bounded group falls back to per-record upserts.
+_ITEM_REJECTION_ERRORS = (
+    ValueError,
+    _ChromaInvalidDimensionException,
+    _ChromaInvalidArgumentError,
+)
 
 # Lazy ChromaDB globals – initialized on first use.
 _chroma_client = None
@@ -475,7 +490,23 @@ def normalize_develop_settings_for_style(
 # ---------------------------------------------------------------------------
 
 
-def add_training_example(
+TRAINING_WRITE_BATCH_SIZE = 10
+
+
+@dataclass
+class TrainingRecord:
+    """One validated training row awaiting a bounded Chroma upsert."""
+
+    photo_id: str
+    embedding: list[float]
+    metadata: dict[str, Any]
+
+
+class AlreadyTrained(ValueError):
+    """A verified RAW-source record already exists for this photo."""
+
+
+def prepare_training_record(
     photo_id: str,
     develop_settings: dict[str, Any],
     embedding: list[float] | None,
@@ -496,38 +527,10 @@ def add_training_example(
     shutter_speed: str | None = None,
     rating: int = 0,
     pick_status: int = 0,
-    skip_discovery: bool = False,
-    force_retrain: bool = True,
     source_provenance: str = "unknown",
     source_stamp: dict[str, Any] | None = None,
-) -> None:
-    """Store or overwrite a training example.
-
-    Args:
-        photo_id:         Stable photo identifier (same as main collection).
-        develop_settings: Raw Lightroom develop settings dict captured from the photo.
-        embedding:        Finite CLIP embedding from a neutral RAW preview.
-        label:            Optional user-facing style label (e.g. "Wedding").
-        filename:         Original filename for display purposes.
-        summary:          Optional short description of the edit style.
-        image_bytes:      Raw image bytes for exposure metric computation.
-        focal_length:     Focal length in mm from EXIF.
-        lens:             Lens model string from EXIF.
-        capture_time_unix: Capture time as Unix timestamp.
-        camera_make:      Camera manufacturer string.
-        camera_model:     Camera model string.
-        camera_profile:   Camera profile name (e.g. "Nikon Z7 Linear").
-        user_keywords:    User-provided keywords (e.g. ["macro", "nature"]).
-        iso:              ISO value.
-        aperture:         Aperture f-number.
-        shutter_speed:    Shutter speed string (e.g. "1/250").
-    """
-    _ensure_initialized()
-    if _training_collection is None:
-        logger.warning(
-            "add_training_example skipped: service not initialized (DB_PATH missing)."
-        )
-        return
+) -> TrainingRecord:
+    """Validate and prepare an example, optionally reading its indexed filename."""
     if not photo_id:
         raise ValueError("photo_id is required")
     if embedding is None:
@@ -552,16 +555,6 @@ def add_training_example(
         raise ValueError(
             "Training source evidence has a missing or stale contract stamp"
         )
-
-    try:
-        existing = _training_collection.get(ids=[photo_id], include=["metadatas"])
-    except _ChromaInternalError:
-        existing = None
-
-    if existing and existing.get("ids"):
-        previous = (existing.get("metadatas") or [{}])[0] or {}
-        if not force_retrain and source_embeddings.verified_training_record(previous):
-            raise ValueError(f"Skipped {photo_id}: Already trained")
 
     from services.photo_constraints import is_stitched_panorama
 
@@ -661,17 +654,188 @@ def add_training_example(
 
     metadata["label"] = label if label and label.strip() else "Uncategorized"
 
-    emb = embedding_array.tolist()
+    return TrainingRecord(photo_id, embedding_array.tolist(), metadata)
 
-    # Upsert: update if already present, add otherwise.
-    if existing and existing.get("ids"):
-        _training_collection.update(
-            ids=[photo_id], embeddings=[emb], metadatas=[metadata]
+
+def write_training_records(
+    records: list[TrainingRecord], *, force_retrain: bool
+) -> dict[str, Exception]:
+    """Persist one bounded group of prepared records with a single upsert.
+
+    The caller owns catalog_write admission. Returns a photo_id -> exception
+    map covering skips and failures only; records absent from the map were
+    written.
+    """
+    if not records:
+        return {}
+    if len(records) > TRAINING_WRITE_BATCH_SIZE:
+        raise ValueError(
+            f"a training write group holds at most {TRAINING_WRITE_BATCH_SIZE} records"
         )
-        logger.debug("Updated training example photo_id=%s", photo_id)
-    else:
-        _training_collection.add(ids=[photo_id], embeddings=[emb], metadatas=[metadata])
-        logger.debug("Added training example photo_id=%s", photo_id)
+    photo_ids = [record.photo_id for record in records]
+    if len(set(photo_ids)) != len(photo_ids):
+        raise ValueError("a training write group cannot repeat a photo_id")
+    try:
+        _ensure_initialized()
+        if _training_collection is None:
+            raise RuntimeError("edit_training collection is unavailable")
+    except Exception as exc:
+        logger.error("Could not open the training collection", exc_info=True)
+        return {photo_id: exc for photo_id in photo_ids}
+
+    errors: dict[str, Exception] = {}
+    rows = records
+    if not force_retrain:
+        from services import source_embeddings
+
+        try:
+            existing = _training_collection.get(ids=photo_ids, include=["metadatas"])
+        except Exception as exc:
+            # Without the existing rows a verified record could be silently
+            # overwritten, so the whole group fails without writing anything.
+            logger.error(
+                "Existing training record lookup failed for %d records: %s",
+                len(records),
+                exc,
+                exc_info=True,
+            )
+            return {record.photo_id: exc for record in records}
+        existing_ids = existing.get("ids") or []
+        existing_metadatas = existing.get("metadatas") or []
+        previous_by_id = {
+            str(existing_ids[index]): existing_metadatas[index] or {}
+            for index in range(min(len(existing_ids), len(existing_metadatas)))
+        }
+        rows = []
+        for record in records:
+            previous = previous_by_id.get(record.photo_id)
+            if previous is not None and source_embeddings.verified_training_record(
+                previous
+            ):
+                errors[record.photo_id] = AlreadyTrained(
+                    f"Skipped {record.photo_id}: Already trained"
+                )
+            else:
+                rows.append(record)
+
+    if not rows:
+        return errors
+
+    try:
+        _training_collection.upsert(
+            ids=[record.photo_id for record in rows],
+            embeddings=[record.embedding for record in rows],
+            metadatas=[record.metadata for record in rows],
+        )
+        return errors
+    except _ITEM_REJECTION_ERRORS as exc:
+        if len(rows) == 1:
+            errors[rows[0].photo_id] = exc
+            return errors
+        logger.warning(
+            "Bulk training upsert rejected %d records; isolating per row",
+            len(rows),
+        )
+    except Exception as exc:
+        # A systemic storage failure cannot be isolated per row; every unsaved
+        # record in the group fails once without any retry writes.
+        logger.error(
+            "Bulk training upsert failed for %d records: %s",
+            len(rows),
+            exc,
+            exc_info=True,
+        )
+        for record in rows:
+            errors[record.photo_id] = exc
+        return errors
+
+    # The bulk rejection may belong to a single row; isolate it with one
+    # attempt per record so valid neighbors still persist.
+    for record in rows:
+        try:
+            _training_collection.upsert(
+                ids=[record.photo_id],
+                embeddings=[record.embedding],
+                metadatas=[record.metadata],
+            )
+        except Exception as exc:
+            errors[record.photo_id] = exc
+    return errors
+
+
+def add_training_example(
+    photo_id: str,
+    develop_settings: dict[str, Any],
+    embedding: list[float] | None,
+    *,
+    label: str | None = None,
+    filename: str | None = None,
+    summary: str | None = None,
+    image_bytes: bytes | None = None,
+    focal_length: float | None = None,
+    lens: str | None = None,
+    capture_time_unix: float | None = None,
+    camera_make: str | None = None,
+    camera_model: str | None = None,
+    camera_profile: str | None = None,
+    user_keywords: list[str] | None = None,
+    iso: float | None = None,
+    aperture: float | None = None,
+    shutter_speed: str | None = None,
+    rating: int = 0,
+    pick_status: int = 0,
+    skip_discovery: bool = False,
+    force_retrain: bool = True,
+    source_provenance: str = "unknown",
+    source_stamp: dict[str, Any] | None = None,
+) -> None:
+    """Store or overwrite a training example.
+
+    Args:
+        photo_id:         Stable photo identifier (same as main collection).
+        develop_settings: Raw Lightroom develop settings dict captured from the photo.
+        embedding:        Finite CLIP embedding from a neutral RAW preview.
+        label:            Optional user-facing style label (e.g. "Wedding").
+        filename:         Original filename for display purposes.
+        summary:          Optional short description of the edit style.
+        image_bytes:      Raw image bytes for exposure metric computation.
+        focal_length:     Focal length in mm from EXIF.
+        lens:             Lens model string from EXIF.
+        capture_time_unix: Capture time as Unix timestamp.
+        camera_make:      Camera manufacturer string.
+        camera_model:     Camera model string.
+        camera_profile:   Camera profile name (e.g. "Nikon Z7 Linear").
+        user_keywords:    User-provided keywords (e.g. ["macro", "nature"]).
+        iso:              ISO value.
+        aperture:         Aperture f-number.
+        shutter_speed:    Shutter speed string (e.g. "1/250").
+    """
+    record = prepare_training_record(
+        photo_id,
+        develop_settings,
+        embedding,
+        label=label,
+        filename=filename,
+        summary=summary,
+        image_bytes=image_bytes,
+        focal_length=focal_length,
+        lens=lens,
+        capture_time_unix=capture_time_unix,
+        camera_make=camera_make,
+        camera_model=camera_model,
+        camera_profile=camera_profile,
+        user_keywords=user_keywords,
+        iso=iso,
+        aperture=aperture,
+        shutter_speed=shutter_speed,
+        rating=rating,
+        pick_status=pick_status,
+        source_provenance=source_provenance,
+        source_stamp=source_stamp,
+    )
+    errors = write_training_records([record], force_retrain=force_retrain)
+    if photo_id in errors:
+        raise errors[photo_id]
 
     # Update style catalog
     if not skip_discovery:
