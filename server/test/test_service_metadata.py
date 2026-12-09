@@ -45,7 +45,14 @@ def service(stub_providers):
 
 
 def test_constructor_registers_all_providers(service):
-    assert set(service.providers.keys()) == {"ollama", "lmstudio", "axengine"}
+    assert set(service.providers) == {
+        "ollama",
+        "lmstudio",
+        "axengine",
+        "magnitude",
+        "llamacpp",
+        "mlxvlm",
+    }
     for name in ("ollama", "lmstudio", "axengine"):
         assert service.provider_status[name] == "available"
 
@@ -258,6 +265,7 @@ def test_model_discovery_only_queries_active_provider(service):
 
 
 def test_generate_metadata_single_no_providers_available(mocker):
+    mocker.patch("services.metadata.LOCAL_CHAT_SERVERS", {})
     # Make every provider class blow up so none register
     for name in (
         "OllamaProvider",

@@ -12,10 +12,13 @@ function SettingsManager.initializeDefaults()
 		if type(prefs.modelKey) == "string" then
 			provider = string.match(prefs.modelKey, "^([^:]+)::")
 		end
-		if provider ~= "ollama" and provider ~= "lmstudio" and provider ~= "axengine" then
-			provider = Defaults.defaultMetadataProvider
+		prefs.activeMetadataProvider = Defaults.defaultMetadataProvider
+		for _, item in ipairs(Defaults.metadataProviderItems) do
+			if item.value == provider then
+				prefs.activeMetadataProvider = provider
+				break
+			end
 		end
-		prefs.activeMetadataProvider = provider
 	end
 	local defaultMap = {
 		ai = "",

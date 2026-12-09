@@ -1,0 +1,132 @@
+"""Offline checks for the three user-managed vision servers."""
+
+import base64
+import io
+import json
+
+from PIL import Image
+import pytest
+from requests import Response
+
+from providers.local_chat import ExternalVisionProvider
+from services.metadata import AnalysisService
+
+
+VISION = {"input_modalities": ["text", "image"], "output_modalities": ["text"]}
+TEXT = {"input_modalities": ["text"], "output_modalities": ["text"]}
+
+
+@pytest.mark.parametrize(
+    "provider_id,base_url,selected,excluded",
+    [
+        (
+            "magnitude",
+            "http://127.0.0.1:10100/inference/v1",
+            {"architecture": VISION},
+            {"architecture": TEXT},
+        ),
+        (
+            "llamacpp",
+            "http://127.0.0.1:8080/v1",
+            {"architecture": VISION},
+            {"architecture": TEXT},
+        ),
+        ("mlxvlm", "http://127.0.0.1:8081/v1", {"loaded": True}, {"loaded": False}),
+    ],
+)
+def test_selected_runtime_tags_photo(mocker, provider_id, base_url, selected, excluded):
+    mocker.patch("time.sleep")
+    for provider in ("OllamaProvider", "LMStudioProvider", "AXEngineProvider"):
+        mocker.patch(f"services.metadata.{provider}")
+    service = AnalysisService()
+    provider = service.providers[provider_id]
+    model = "local/vision-model"
+    catalog = {"data": [{"id": model, **selected}, {"id": "other", **excluded}]}
+    completion = {
+        "choices": [
+            {
+                "message": {
+                    "content": '{"caption":"A red square.","keywords":["Square","Red"]}'
+                }
+            }
+        ]
+    }
+    uploaded = []
+
+    def respond(method, url, **kwargs):
+        assert provider.session.trust_env is False
+        assert kwargs["allow_redirects"] is False
+        if method == "GET":
+            assert url == base_url + "/models"
+            body = catalog
+        else:
+            assert (method, url) == ("POST", base_url + "/chat/completions")
+            uploaded.append(kwargs["json"])
+            body = completion
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        response._content_consumed = True
+        return response
+
+    mocker.patch.object(provider.session, "request", side_effect=respond)
+    service.set_active_provider(provider_id)
+    assert service.get_available_models() == {
+        provider_id: [{"key": model, "label": model}]
+    }
+    source = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(source, format="PNG")
+    options = dict(
+        provider=provider_id,
+        model=model,
+        language="English",
+        temperature=0.1,
+        submit_keywords=False,
+        submit_folder_names=False,
+        generate_caption=True,
+        generate_title=False,
+        generate_alt_text=False,
+        generate_keywords=True,
+    )
+    result = service.generate_metadata_single("my-photo", source.getvalue(), options)
+    assert result.success and result.caption == "A red square."
+    assert result.keywords == ["Square", "Red"]
+    assert result.uuid == "my-photo"
+    (payload,) = uploaded
+    assert payload["model"] == model
+    assert payload["response_format"]["json_schema"]["schema"]["required"] == [
+        "caption",
+        "keywords",
+    ]
+    url = payload["messages"][1]["content"][1]["image_url"]["url"]
+    prefix, encoded = url.split(",", 1)
+    assert prefix == "data:image/jpeg;base64"
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as img:
+        assert img.getpixel((0, 0))[0] > 250
+
+    # A stale selection cannot trigger a load, or send a photo to a text model.
+    result = service.generate_metadata_single(
+        "my-photo", source.getvalue(), {**options, "model": "other"}
+    )
+    assert not result.success
+    assert len(uploaded) == 1
+
+    completion["choices"][0]["message"]["content"] = "{}"
+    assert not service.generate_metadata_single(
+        "my-photo", source.getvalue(), options
+    ).success
+
+
+@pytest.mark.parametrize("vision,expected", [(True, ["local"]), (False, [])])
+def test_older_single_model_llama_server(mocker, vision, expected):
+    provider = ExternalVisionProvider("llamacpp")
+    fetch = mocker.patch.object(
+        provider,
+        "_request_json",
+        side_effect=[
+            {"data": [{"id": "local"}]},
+            {"modalities": {"vision": vision}},
+        ],
+    )
+    assert provider.list_available_models() == expected
+    assert fetch.call_args.args == ("GET", "/props")

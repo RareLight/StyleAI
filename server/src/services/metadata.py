@@ -12,6 +12,7 @@ from providers.base import (
 )
 from providers.ollama import OllamaProvider
 from providers.lmstudio import LMStudioProvider
+from providers.local_chat import ExternalVisionProvider, LOCAL_CHAT_SERVERS
 from providers.axengine import AXEngineProvider
 from config import logger, DEFAULT_METADATA_PROVIDER
 from PIL import Image
@@ -22,7 +23,9 @@ import threading
 
 _inference_lock = threading.Lock()
 
-SUPPORTED_METADATA_PROVIDERS = frozenset({"disabled", "ollama", "lmstudio", "axengine"})
+SUPPORTED_METADATA_PROVIDERS = frozenset(
+    {"disabled", "ollama", "lmstudio", "axengine", *LOCAL_CHAT_SERVERS}
+)
 
 
 class AnalysisService:
@@ -106,6 +109,10 @@ class AnalysisService:
             self.provider_errors["axengine"] = str(e)
             logger.error("[FAIL] Failed to initialize AX Engine provider: %s", e)
 
+        for name in LOCAL_CHAT_SERVERS:
+            self.providers[name] = ExternalVisionProvider(name)
+            self.provider_status[name] = "registered"
+
         if not self.providers:
             logger.error(
                 "[WARN] No LLM providers available! Metadata generation will not work."
@@ -128,6 +135,9 @@ class AnalysisService:
             raise ValueError(
                 f"unsupported metadata provider: {normalized or '(empty)'}"
             )
+        if normalized in LOCAL_CHAT_SERVERS:
+            ready = self.providers[normalized].is_available()
+            self.provider_status[normalized] = "available" if ready else "unavailable"
         if normalized == "axengine":
             ax_provider = self.providers.get("axengine")
             configure = getattr(ax_provider, "configure_model_root", None)
@@ -550,6 +560,7 @@ class AnalysisService:
         for provider_name, provider_instance in self._selected_provider_items():
             try:
                 if not provider_instance.is_available():
+                    self.provider_status[provider_name] = "unavailable"
                     result[provider_name] = []
                     continue
 

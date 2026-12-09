@@ -153,17 +153,10 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.serviceRepairStatus = ""
 
 	local function providerDisplayName(provider)
-		if provider == "disabled" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled")
-		end
-		if provider == "ollama" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderOllama=Ollama")
-		end
-		if provider == "lmstudio" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderLmStudio=LM Studio")
-		end
-		if provider == "axengine" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderAxEngine=AX Engine")
+		for _, item in ipairs(Defaults.metadataProviderItems) do
+			if item.value == provider then
+				return item.title
+			end
 		end
 		return tostring(provider or "")
 	end

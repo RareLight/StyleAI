@@ -1309,12 +1309,12 @@ function Util.checkPluginHealth(options)
 		})
 	end
 
-	if not health.ollama and not health.lmstudio then
+	if not health[health.activeMetadataProvider] then
 		report.healthy = false
 		table.insert(report.issues, {
 			title = LOC("$$$/StyleAI/Health/LocalLlmMissing=No local LLM is configured for AI generation."),
 			hint = LOC(
-				"$$$/StyleAI/Health/LocalLlmMissingHint=Configure Ollama or LM Studio with an open-weights vision model to generate keywords and descriptions."
+				"$$$/StyleAI/Health/LocalLlmMissingHint=Configure a local vision model to generate keywords and descriptions."
 			),
 			critical = options.requireProviders == true,
 		})

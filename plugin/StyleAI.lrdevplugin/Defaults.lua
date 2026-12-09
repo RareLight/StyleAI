@@ -27,6 +27,9 @@ Defaults.metadataProviderItems = {
 	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderOllama=Ollama"), value = "ollama" },
 	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderLmStudio=LM Studio"), value = "lmstudio" },
 	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderAxEngine=AX Engine"), value = "axengine" },
+	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderMagnitude=Magnitude"), value = "magnitude" },
+	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderLlamaCpp=llama.cpp"), value = "llamacpp" },
+	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderMlxVlm=MLX-VLM"), value = "mlxvlm" },
 }
 
 Defaults.defaultKeywordCategories = {

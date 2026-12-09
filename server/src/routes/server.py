@@ -4,7 +4,7 @@ from flask import Blueprint, jsonify, request, send_file
 import server_lifecycle
 import config
 from config import logger
-from services.metadata import get_analysis_service
+from services.metadata import SUPPORTED_METADATA_PROVIDERS, get_analysis_service
 from services import version as service_version
 
 server_bp = Blueprint("server", __name__)
@@ -218,10 +218,7 @@ def metadata_provider():
     return jsonify(
         {
             "active_provider": service.get_active_provider(),
-            "supported_providers": sorted(
-                configured
-                for configured in ("disabled", "ollama", "lmstudio", "axengine")
-            ),
+            "supported_providers": sorted(SUPPORTED_METADATA_PROVIDERS),
         }
     )
 

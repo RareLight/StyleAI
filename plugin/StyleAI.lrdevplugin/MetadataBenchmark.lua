@@ -732,7 +732,7 @@ function MetadataBenchmark.run(ctx)
 		LrDialogs.message(
 			LOC("$$$/StyleAI/MetadataBenchmark/NoModelsTitle=No Models Selected"),
 			LOC(
-				"$$$/StyleAI/MetadataBenchmark/Unavailable=No local vision-capable Ollama or LM Studio models are available."
+				"$$$/StyleAI/MetadataBenchmark/Unavailable=No local vision models are available."
 			),
 			"warning"
 		)

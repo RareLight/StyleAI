@@ -177,7 +177,7 @@ function OnboardingWizard.show()
 					fill_horizontal = 1,
 					UIFactory.HelpText(f, {
 						title = LOC(
-							"$$$/StyleAI/Onboarding/Step3Desc=For generated metadata, choose Ollama, LM Studio, or AX Engine under Local metadata API in Plug-in Manager. For AX Engine, set the AX model folder there."
+							"$$$/StyleAI/Onboarding/Step3Desc=For generated metadata, choose Ollama, LM Studio, Magnitude, llama.cpp, MLX-VLM, or AX Engine under Local metadata API in Plug-in Manager. For AX Engine, set the AX model folder there."
 						),
 					}),
 					f:spacer({ height = 10 }),
