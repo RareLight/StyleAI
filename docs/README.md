@@ -7,6 +7,9 @@ architecture.
 
 ## Implementation and release-gate checklists
 
+- [Editing policy training and inference validation plan](EDITING_POLICY_VALIDATION_PLAN.md)
+  records the ML audit baselines, proposed implementation, whole-shoot benchmark,
+  and blind Lightroom review protocol.
 - [`INDEXING_RECOVERY_AUDIT_IMPLEMENTATION_CHECKLIST.md`](INDEXING_RECOVERY_AUDIT_IMPLEMENTATION_CHECKLIST.md)
   tracks the stable-ID, cancellation, bounded training-preflight, progress,
   validation, and repository-cleanup fixes identified by the August 2026
