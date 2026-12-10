@@ -15,6 +15,10 @@ architecture.
   tracks the implemented conservative batching/coherence foundation and the
   remaining held-out and human release gates for exact target reuse.
 
+## Future development gates
+
+- [Built-in local tagging on Apple silicon](LLM_METADATA_BENCHMARK_IMPLEMENTATION_CHECKLIST.md#built-in-local-tagging-on-apple-silicon) is deferred. The gate covers a bundled `llama-server`, an optional model download, and the Lightroom evidence needed for a release decision.
+
 ## Source of truth
 
 - Repository/agent contracts live in `README.md`, `CONTRIBUTING.md`,
