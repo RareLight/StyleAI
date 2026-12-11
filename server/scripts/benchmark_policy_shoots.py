@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import platform
 import sys
 from pathlib import Path
 
@@ -10,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
-def fixture(n, width, seed, stamps):
+def fixture(n, width, seed, stamps, extra_targets):
     rng = np.random.default_rng(seed)
     prototypes = rng.normal(size=(2, width))
     rows, manifest = [], []
@@ -23,6 +25,23 @@ def fixture(n, width, seed, stamps):
         crop = (
             {"left": 0.07, "right": 0.94, "top": 0.1, "bottom": 0.97} if group else {}
         )
+        target = {"exposure": 1 - light, "contrast": 5 + 20 * group, "crop": crop}
+        extra = (
+            "highlights",
+            "shadows",
+            "whites",
+            "blacks",
+            "texture",
+            "clarity",
+            "vibrance",
+            "saturation",
+        )
+        target.update(
+            {
+                key: (j + 1) * (light - 0.5)
+                for j, key in enumerate(extra[:extra_targets])
+            }
+        )
         metadata = {
             **stamps,
             "source_provenance": "raw_preview",
@@ -34,9 +53,7 @@ def fixture(n, width, seed, stamps):
             "camera_make": "test",
             "capture_time": 100 + i * 60,
             "exp_luminance_mean": light,
-            "canonical_settings": json.dumps(
-                {"exposure": 1 - light, "contrast": 5 + 20 * group, "crop": crop}
-            ),
+            "canonical_settings": json.dumps(target),
         }
         rows.append(
             {"photo_id": photo, "embedding": embedding.tolist(), "metadata": metadata}
@@ -60,15 +77,64 @@ def main():
     parser.add_argument("--width", type=int, default=1152)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--extra-targets",
+        type=int,
+        choices=range(9),
+        default=0,
+        help="Additional Develop sliders",
+    )
+    parser.add_argument(
+        "--repeats", type=int, default=1, help="Repeat fits in the same process"
+    )
+    parser.add_argument(
+        "--baseline-checkout",
+        type=Path,
+        help="Include a frozen local Git checkout in the comparison",
+    )
     args = parser.parse_args()
-    if args.examples < 25 or args.width < 1:
-        parser.error("Need at least 25 examples and one feature")
+    if args.examples < 25 or args.width < 1 or args.repeats < 1:
+        parser.error("Need at least 25 examples, one feature, and one repetition")
     sys.argv = [sys.argv[0], "--db-path", ":memory:"]
     from services.source_embeddings import _METADATA_KEYS
     from services.policy_shoot_evaluation import evaluate_shoots
 
-    rows, manifest = fixture(args.examples, args.width, args.seed, _METADATA_KEYS)
-    report = evaluate_shoots(rows, manifest, seed=args.seed)
+    rows, manifest = fixture(
+        args.examples, args.width, args.seed, _METADATA_KEYS, args.extra_targets
+    )
+    runs = []
+    for index in range(args.repeats):
+        report = evaluate_shoots(
+            rows, manifest, seed=args.seed, baseline_checkout=args.baseline_checkout
+        )
+        runs.append(
+            {
+                "iteration": index + 1,
+                "process_warm": index > 0,
+                "candidates": {
+                    name: result["timings"]
+                    for name, result in report["candidates"].items()
+                    if "timings" in result
+                },
+            }
+        )
+    report["benchmark"] = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "examples": args.examples,
+        "embedding_width": args.width,
+        "extra_targets": args.extra_targets,
+        "threads": {
+            name: os.environ.get(name)
+            for name in (
+                "OPENBLAS_NUM_THREADS",
+                "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+            )
+        },
+        "runs": runs,
+    }
     if args.output:
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False))
     for name, candidate in report["candidates"].items():
@@ -78,7 +144,7 @@ def main():
             "/",
             candidate["test"]["eligible"],
             candidate["test"]["fidelity"]["normalized_rmse"],
-            candidate["timings"],
+            candidate.get("timings", {}),
         )
 
 

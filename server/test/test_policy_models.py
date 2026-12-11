@@ -186,3 +186,20 @@ def test_ridge_solver_parity(width, alpha):
         model.predict(x), model.standardizer_.inverse_target(expected), atol=1e-9
     )
     assert model.solver_ == ("cholesky" if alpha else "pseudoinverse")
+
+
+def test_uniform_weight_pls_matches_centered_unweighted_reference_after_reload():
+    import pickle
+    from sklearn.cross_decomposition import PLSRegression
+
+    rng = np.random.default_rng(99)
+    x, y = rng.normal(size=(48, 7)), rng.normal(size=(48, 4))
+    probe = rng.normal(size=(8, 7))
+    model = WeightedPLS(n_components=3).fit(x, y)
+    scaler = model.standardizer_
+    reference = PLSRegression(n_components=3, scale=False, tol=1e-15, max_iter=5000)
+    reference.fit(scaler.transform_source(x), scaler.transform_target(y))
+    expected = scaler.inverse_target(reference.predict(scaler.transform_source(probe)))
+    np.testing.assert_allclose(
+        pickle.loads(pickle.dumps(model)).predict(probe), expected, rtol=1e-6, atol=1e-7
+    )

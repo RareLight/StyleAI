@@ -51,6 +51,7 @@ from .policy_recommendations import (
 )
 from .policy_targets import (
     TARGET_SCHEMA_VERSION,
+    GEOMETRY_APPLICABILITY_THRESHOLD,
     AbsoluteTarget,
     default_flat_target_value,
     flatten_absolute_target,
@@ -152,6 +153,7 @@ class PartitionArtifactPrediction:
     confidence: float
     entropy: float
     flat_target: dict[str, float]
+    geometry_abstention_reason: str | None = None
 
 
 def _database_path() -> str:
@@ -356,7 +358,9 @@ def _prepare_rows(raw_examples: list[dict[str, Any]]) -> list[dict[str, Any]]:
             or float(np.linalg.norm(normalized_embedding)) <= 0
         ):
             continue
-        normalized_embedding /= np.linalg.norm(normalized_embedding)
+        normalized_embedding = normalized_embedding / np.linalg.norm(
+            normalized_embedding
+        )
         canonical = _safe_json_dict(metadata.get("canonical_settings"))
         flat_target = flatten_absolute_target(canonical, include_applicability=True)
         if not flat_target:
@@ -1180,7 +1184,10 @@ def _fit_partition(
                     if hard_labels[i] == idx
                     and row["flat_target"].get(label + "_is_applied") == 1
                     and all(key in row["flat_target"] for key in fields)
-                    and valid_crop_rectangle(row["canonical_target"].get("crop", {}))
+                    and (
+                        label == "rotation"
+                        or valid_crop_rectangle(row["canonical_target"].get("crop", {}))
+                    )
                 ]
                 if len(members) >= MIN_PARTITION_EXAMPLES:
                     y = np.asarray(
@@ -2105,6 +2112,10 @@ def predict_with_artifacts(
     if artifact_prediction is None:
         return None
     policy_index = artifact_prediction.policy_index
+    if getattr(artifact_prediction, "geometry_abstention_reason", None):
+        rendering_intent["geometry_abstention_reason"] = (
+            artifact_prediction.geometry_abstention_reason
+        )
     target = unflatten_absolute_target(artifact_prediction.flat_target)
     canonical_current = training_service.normalize_develop_settings_for_style(
         current_settings or {}
@@ -2189,7 +2200,10 @@ def predict_partition_artifact(
             return None
         policy_index = artifact.policy_ids.index(policy_override)
         confidence = assignment.responsibilities[policy_index]
-        if confidence < 0.40:
+        distance = artifact.mixture.source_gate_distances(source[np.newaxis, :])[
+            0, policy_index
+        ]
+        if confidence < 0.40 or distance > artifact.mixture.maximum_gate_distance:
             return None
     else:
         if assignment.ambiguous or assignment.policy_index is None:
@@ -2214,10 +2228,16 @@ def predict_partition_artifact(
     for target_index, key in enumerate(artifact.target_keys):
         lower, upper = artifact.slider_bounds[policy_index][key]
         flat_prediction[key] = float(np.clip(predicted[target_index], lower, upper))
+    declined_geometry = []
     if artifact.geometry_models is not None:
         models = artifact.geometry_models[policy_index]
         for label in ("crop", "rotation"):
             if label not in models:
+                if (
+                    flat_prediction.get(label + "_is_applied", 0.0)
+                    >= GEOMETRY_APPLICABILITY_THRESHOLD
+                ):
+                    declined_geometry.append("insufficient_" + label + "_support")
                 flat_prediction[label + "_is_applied"] = 0.0
                 continue
             fields, model = models[label]
@@ -2232,6 +2252,7 @@ def predict_partition_artifact(
         confidence=float(confidence),
         entropy=assignment.entropy,
         flat_target=flat_prediction,
+        geometry_abstention_reason=",".join(declined_geometry) or None,
     )
 
 

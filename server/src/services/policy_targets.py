@@ -115,7 +115,13 @@ def default_flat_target_value(key: str) -> float:
 def valid_crop_rectangle(crop: dict) -> bool:
     edges = {key: crop.get(key, neutral) for key, neutral in CROP_NEUTRAL.items()}
     return (
-        all(math.isfinite(v) and 0 <= v <= 1 for v in edges.values())
+        all(
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and 0 <= v <= 1
+            for v in edges.values()
+        )
         and edges["left"] < edges["right"]
         and edges["top"] < edges["bottom"]
     )

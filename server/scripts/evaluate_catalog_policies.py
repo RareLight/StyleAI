@@ -70,7 +70,28 @@ def main() -> int:
         type=Path,
         help="Optional fixed baseline recipes from the same training set and split",
     )
+    parser.add_argument(
+        "--save-reference",
+        type=Path,
+        help="Save local per-photo reference recipes for a future comparison",
+    )
+    parser.add_argument(
+        "--build-id", help="Exact build or commit that generated the reference"
+    )
+    parser.add_argument(
+        "--baseline-checkout",
+        type=Path,
+        help="Fit and score the editing-policy reference in a separate local StyleAI Git checkout",
+    )
     args = parser.parse_args()
+    if args.frozen_report and args.baseline_checkout:
+        parser.error("Select either --baseline-checkout or --frozen-report")
+    if (
+        args.save_reference or args.frozen_report or args.baseline_checkout
+    ) and not args.shoot_manifest:
+        parser.error("Snapshot options require --shoot-manifest")
+    if bool(args.save_reference) != bool(args.build_id):
+        parser.error("Use --save-reference together with --build-id")
 
     database_path = args.db_path.expanduser().resolve()
     if not database_path.is_dir():
@@ -104,6 +125,8 @@ def main() -> int:
             manifest,
             holdouts=args.holdout_shoots,
             seed=args.seed,
+            capture_build=args.build_id,
+            baseline_checkout=args.baseline_checkout,
             frozen=json.loads(args.frozen_report.read_text())
             if args.frozen_report
             else None,
@@ -114,6 +137,12 @@ def main() -> int:
             / "evaluation_reports"
             / f"shoots-{report['manifest_fingerprint'][:12]}.json"
         )
+        if args.save_reference:
+            if output.resolve() == args.save_reference.resolve():
+                parser.error(
+                    "Use separate files for aggregate results and per-photo recipes"
+                )
+            _atomic_json(args.save_reference, report.pop("reference_snapshot"))
         _atomic_json(output, report)
         print(f"Shoot evaluation report: {output}")
         return 0

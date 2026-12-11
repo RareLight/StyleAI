@@ -736,3 +736,76 @@ def test_canceled_candidate_preserves_active_generation(policy_database, monkeyp
         policy_runtime._load_active_artifacts().popitem()[1].generation_id
         == first["generation_id"]
     )
+
+
+@pytest.mark.parametrize("strength", [0.5, 1.0])
+def test_invalid_crop_preserves_user_rectangle_and_independent_edits(
+    monkeypatch, strength
+):
+    example = _examples()[0]
+    row = policy_runtime._prepare_rows([example])[0]
+    artifact = SimpleNamespace(
+        feature_names=row["feature_names"],
+        generation_id="offline",
+        policy_ids=("chosen",),
+        policy_names=("Chosen",),
+        partition_key=row["partition_key"],
+        target_keys=("exposure", "crop_left", "crop_angle"),
+        example_photo_ids=[["one"]],
+    )
+    monkeypatch.setattr(
+        policy_runtime,
+        "predict_partition_artifact",
+        lambda *a, **kw: policy_runtime.PartitionArtifactPrediction(
+            0,
+            1.0,
+            0.0,
+            {
+                "crop_left": 0.85,
+                "crop_is_applied": 1.0,
+                "crop_angle": 2.0,
+                "rotation_is_applied": 1.0,
+                "exposure": 1.0,
+            },
+        ),
+    )
+    result = policy_runtime.predict_with_artifacts(
+        {row["partition_key"]: artifact},
+        None,
+        embedding=example["embedding"],
+        metadata=example["metadata"],
+        current_settings={
+            "Exposure2012": 0,
+            "CropLeft": 0.1,
+            "CropRight": 0.7,
+            "CropAngle": 0,
+        },
+        strength=strength,
+    )
+    assert result.applied["crop"] == {"angle": 2 * strength}
+    assert result.applied["exposure"] == strength
+    assert (
+        result.rendering_intent["geometry_abstention_reason"]
+        == "invalid_predicted_rectangle"
+    )
+
+
+def test_override_requires_absolute_gate_support():
+    rows = policy_runtime._prepare_rows(_examples(24))
+    curated, weights = policy_runtime._curate_bursts(rows)
+    artifact = policy_runtime._fit_partition(
+        curated, weights, generation_id="offline", seed=17
+    )
+    row = rows[0]
+    distant = -row["normalized_embedding"]
+    source, _ = policy_runtime._source_row(row["metadata"], distant)
+    assert (
+        policy_runtime.predict_partition_artifact(
+            artifact,
+            source=source,
+            embedding=distant,
+            metadata=row["metadata"],
+            policy_override=artifact.policy_ids[0],
+        )
+        is None
+    )

@@ -155,7 +155,7 @@ def _split(rows, manifest, holdouts):
     }
 
 
-def _fit(training, options, seed):
+def _training_samples(training):
     partitions = defaultdict(list)
     by_photo = {}
     for entry, row in training:
@@ -168,18 +168,25 @@ def _fit(training, options, seed):
         row["partition_key"] = runtime.hard_partition_key(row["metadata"])
         partitions[row["partition_key"]].append(row)
         by_photo[row["photo_id"]] = entry
-    artifacts, samples, selector_rows, style_labels = {}, {}, [], {}
+    samples = {}
     for key, group in sorted(partitions.items()):
         curated, w = runtime._curate_bursts(group)
         subset = runtime._bounded_group_sample(
             np.asarray([r["burst_group_id"] for r in curated])
         )
         curated, w = [curated[i] for i in subset], w[subset]
-        samples[key] = curated, w
-        if len(curated) < runtime.MIN_PARTITION_EXAMPLES:
-            continue
         for row in curated:
             row["validation_group"] = by_photo[row["photo_id"]]["shoot_id"]
+        samples[key] = curated, w
+    return samples, by_photo
+
+
+def _fit(training, options, seed):
+    samples, by_photo = _training_samples(training)
+    artifacts, selector_rows, style_labels = {}, [], {}
+    for key, (curated, w) in samples.items():
+        if len(curated) < runtime.MIN_PARTITION_EXAMPLES:
+            continue
         artifact = runtime._fit_partition(
             curated, w, generation_id="offline", seed=seed, **options
         )
@@ -206,7 +213,67 @@ def _fit(training, options, seed):
     )
 
 
-def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
+def _known_partition(row, artifacts, scales):
+    artifact = artifacts.get(
+        runtime.hard_partition_key(
+            {**row["metadata"], "rendering_state": row["rendering_state"]}
+        )
+    )
+    if artifact is None:
+        return None
+    result = runtime.predict_partition_artifact(
+        artifact,
+        source=row["source"],
+        metadata=row["metadata"],
+        embedding=row["normalized_embedding"],
+    )
+    if result is None:
+        return None
+    keys = result.flat_target.keys() & scales.keys()
+    return _PredictionRow(
+        row["photo_id"],
+        result.confidence,
+        result.entropy,
+        {k: row["flat_target"].get(k, default_flat_target_value(k)) for k in keys},
+        {k: result.flat_target[k] for k in keys},
+    )
+
+
+def _apply_recipe(current, recipe):
+    final = dict(current)
+    for key, value in recipe.items():
+        if isinstance(value, dict) and isinstance(current.get(key), dict):
+            final[key] = _apply_recipe(current[key], value)
+        else:
+            final[key] = value
+    return final
+
+
+def _starting_metadata(row, start):
+    # Remove final rendering labels; only a supplied starting state is observable.
+    meta = dict(row["metadata"])
+    for key in (
+        "camera_profile",
+        "is_hdr",
+        "develop_settings",
+        "canonical_settings",
+        "rendering_state_json",
+    ):
+        meta.pop(key, None)
+    state = rendering_state_from_settings(
+        start,
+        camera_make=meta.get("camera_make"),
+        camera_model=meta.get("camera_model"),
+    )
+    meta.update(
+        rendering_state=state,
+        camera_profile=state["profile"]["display_name"],
+        is_hdr=state["is_hdr"],
+    )
+    return meta
+
+
+def _evaluate(frame, artifacts, selector, scales, labels, frozen=None, capture=False):
     records = []
     for item, row in frame:
         entry = {"id": row["photo_id"], "shoot": item["shoot_id"], "reason": None}
@@ -214,27 +281,10 @@ def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
         start = item.get("starting_settings")
         if not isinstance(start, dict):
             entry["reason"] = "unknown_starting_state"
+            if frozen is None:
+                entry["known_partition"] = _known_partition(row, artifacts, scales)
             continue
-        # Remove final rendering labels; only a supplied starting state is observable.
-        meta = dict(row["metadata"])
-        for key in (
-            "camera_profile",
-            "is_hdr",
-            "develop_settings",
-            "canonical_settings",
-            "rendering_state_json",
-        ):
-            meta.pop(key, None)
-        state = rendering_state_from_settings(
-            start,
-            camera_make=meta.get("camera_make"),
-            camera_model=meta.get("camera_model"),
-        )
-        meta.update(
-            rendering_state=state,
-            camera_profile=state["profile"]["display_name"],
-            is_hdr=state["is_hdr"],
-        )
+        meta = _starting_metadata(row, start)
         started = perf_counter()
         if frozen is not None:
             saved = frozen[row["photo_id"]]
@@ -246,7 +296,12 @@ def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
                 confidence=saved["confidence"],
                 entropy=saved["entropy"],
                 policy_id=saved["policy_id"],
-                rendering_intent={"effective": saved["effective_state"]},
+                rendering_intent={
+                    "effective": saved["effective_state"],
+                    "geometry_abstention_reason": saved.get(
+                        "geometry_abstention_reason"
+                    ),
+                },
             )
         else:
             result = runtime.predict_with_artifacts(
@@ -267,13 +322,23 @@ def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
                 else "ambiguous_style"
             )
             continue
+        if capture:
+            entry["snapshot"] = {
+                "recipe": result.applied,
+                "confidence": result.confidence,
+                "entropy": result.entropy,
+                "policy_id": result.policy_id,
+                "effective_state": result.rendering_intent["effective"],
+                "geometry_abstention_reason": result.rendering_intent.get(
+                    "geometry_abstention_reason"
+                ),
+            }
         starting = runtime.training_service.normalize_develop_settings_for_style(start)
-        final = {**starting, **result.applied}
-        final["crop"] = {**starting.get("crop", {}), **result.applied.get("crop", {})}
+        final = _apply_recipe(starting, result.applied)
         predicted = flatten_absolute_target(final, include_applicability=True)
         # Lightroom keeps the starting values for controls omitted from a recipe.
         current = flatten_absolute_target(
-            runtime.training_service.normalize_develop_settings_for_style(start),
+            starting,
             include_applicability=True,
         )
         predicted = {
@@ -285,6 +350,14 @@ def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
         }
         entry["prediction"] = _PredictionRow(
             row["photo_id"], result.confidence, result.entropy, actual, predicted
+        )
+        entry["changed_existing_crop"] = current.get("crop_is_applied", 0) == 1 and any(
+            abs(
+                predicted.get("crop_" + key, neutral)
+                - current.get("crop_" + key, neutral)
+            )
+            > 1e-4
+            for key, neutral in CROP_NEUTRAL.items()
         )
         entry["crop_decision"] = (
             predicted.get("crop_is_applied", 0) >= 0.7,
@@ -298,6 +371,7 @@ def _evaluate(frame, artifacts, selector, scales, labels, frozen=None):
         )
         if item.get("intent") and result.policy_id in labels:
             entry["intent_match"] = item["intent"] == labels[result.policy_id]
+            entry["intent_pair"] = (item["intent"], labels[result.policy_id])
         crop = result.applied.get("crop", {})
         truth = row["canonical_target"].get("crop", {})
         if row["flat_target"].get("crop_is_applied") and all(
@@ -334,7 +408,27 @@ def _summary(records, scales):
     )
     latencies = [r["latency_ms"] for r in records if "latency_ms" in r]
     labeled = [r["intent_match"] for r in admitted if "intent_match" in r]
+    diagnostic = [
+        r["known_partition"] for r in records if r.get("known_partition") is not None
+    ]
+    confusion = defaultdict(Counter)
+    for r in admitted:
+        if "intent_pair" in r:
+            intended, assigned = r["intent_pair"]
+            confusion[intended][assigned] += 1
     return {
+        "known_partition_diagnostic": {
+            "eligible": sum("known_partition" in r for r in records),
+            "predicted": len(diagnostic),
+            "fidelity": _score_predictions(
+                diagnostic,
+                scales=scales,
+                catastrophic_error_threshold=0.5,
+                include_photo_ids=False,
+            ),
+        },
+        "intent_confusion": {name: dict(counts) for name, counts in confusion.items()},
+        "wrong_rendering_state": sum(not r["rendering_match"] for r in admitted),
         "eligible": len(records),
         "attempted": sum(r["reason"] != "unknown_starting_state" for r in records),
         "latency_ms_p50_p95": np.percentile(latencies, [50, 95]).tolist()
@@ -346,6 +440,7 @@ def _summary(records, scales):
         "abstentions": dict(Counter(r["reason"] for r in records if r["reason"])),
         "rendering_matches": sum(r["rendering_match"] for r in admitted),
         "false_crops": sum(r["crop_decision"] == (True, False) for r in admitted),
+        "changed_existing_crops": sum(r["changed_existing_crop"] for r in admitted),
         "missed_crops": sum(r["crop_decision"] == (False, True) for r in admitted),
         "declined_geometry": sum(r["geometry_declined"] for r in admitted),
         "labeled_assignments": sum("intent_match" in r for r in admitted),
@@ -353,6 +448,23 @@ def _summary(records, scales):
         "crop_iou": [r["crop_iou"] for r in admitted if "crop_iou" in r],
         "fidelity": fidelity,
     }
+
+
+def _training_fingerprint(training):
+    digest = sha256()
+    for _, row in sorted(training, key=lambda item: item[1]["photo_id"]):
+        identity = [
+            row["photo_id"],
+            row["metadata"]["source_embedding_fingerprint"],
+            row["canonical_target"],
+            row["rendering_state"],
+            row["categories"],
+        ]
+        digest.update(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        )
+        digest.update(np.asarray(row["source"], dtype="<f8").tobytes())
+    return digest.hexdigest()
 
 
 def evaluate_shoots(
@@ -363,6 +475,8 @@ def evaluate_shoots(
     seed=17,
     candidates=tuple(CANDIDATES),
     frozen=None,
+    capture_build=None,
+    baseline_checkout=None,
 ):
     if not candidates or len(set(candidates)) != len(candidates):
         raise ValueError("Select distinct candidates for evaluation")
@@ -377,23 +491,7 @@ def evaluate_shoots(
     report = {
         "schema_version": "styleai-shoot-evaluation-v1",
         "manifest_fingerprint": fingerprint,
-        "training_fingerprint": sha256(
-            json.dumps(
-                sorted(
-                    [
-                        (
-                            row["photo_id"],
-                            row["metadata"]["source_embedding_fingerprint"],
-                            row["flat_target"],
-                            row["source"].tolist(),
-                            row["partition_key"],
-                        )
-                        for _, row in frames["train"]
-                    ]
-                ),
-                sort_keys=True,
-            ).encode()
-        ).hexdigest(),
+        "training_fingerprint": _training_fingerprint(frames["train"]),
         "algorithm": runtime.POLICY_ALGORITHM_VERSION,
         "target_schema": runtime.TARGET_SCHEMA_VERSION,
         "seed": seed,
@@ -401,6 +499,9 @@ def evaluate_shoots(
         "exclusions": exclusions,
         "candidates": {},
     }
+    target_coverage = manifest.get("target_coverage", 0.5)
+    if not isinstance(target_coverage, (float, int)) or not 0 < target_coverage <= 1:
+        raise ValueError("target_coverage must be in (0, 1]")
     predictions = {}
     for name in candidates:
         opts = CANDIDATES[name]
@@ -427,12 +528,69 @@ def evaluate_shoots(
         }
         start = perf_counter()
         records = {
-            split: _evaluate(frames[split], artifacts, selector, scales, labels)
+            split: _evaluate(
+                frames[split],
+                artifacts,
+                selector,
+                scales,
+                labels,
+                capture=bool(capture_build) and name == "reference",
+            )
             for split in ("validation", "test")
         }
+        if capture_build and name == "reference":
+            report["reference_snapshot"] = {
+                "build": capture_build,
+                "manifest_fingerprint": fingerprint,
+                "training_fingerprint": report["training_fingerprint"],
+                "intent_by_policy": labels,
+                "predictions": {
+                    r["id"]: r.get("snapshot", {"abstention_reason": r["reason"]})
+                    for group in records.values()
+                    for r in group
+                },
+            }
         timings["prediction_seconds"] = perf_counter() - start
+        ordered_confidences = sorted(
+            (
+                r["prediction"].confidence
+                for r in records["validation"]
+                if "prediction" in r
+            ),
+            reverse=True,
+        )
+        needed = math.ceil(target_coverage * len(records["validation"]))
+        threshold = (
+            ordered_confidences[needed - 1]
+            if len(ordered_confidences) >= needed
+            else None
+        )
+
+        def at_threshold(split):
+            return _summary(
+                [
+                    {
+                        "id": r["id"],
+                        "shoot": r["shoot"],
+                        "reason": "below_calibrated_confidence",
+                    }
+                    if threshold is not None
+                    and "prediction" in r
+                    and r["prediction"].confidence < threshold
+                    else r
+                    for r in records[split]
+                ],
+                scales,
+            )
+
         predictions[name] = records["test"]
         report["candidates"][name] = {
+            "calibration": {
+                "target_coverage": target_coverage,
+                "minimum_confidence": threshold,
+                "validation": at_threshold("validation"),
+                "test": at_threshold("test"),
+            },
             "options": opts,
             "timings": timings,
             "validation": _summary(records["validation"], scales),
@@ -448,6 +606,31 @@ def evaluate_shoots(
                 for key, art in artifacts.items()
             },
         }
+    if baseline_checkout is not None:
+        if frozen is not None:
+            raise ValueError("Choose a baseline checkout or saved predictions")
+        from .policy_frozen_reference import run_frozen_reference
+
+        samples, _ = _training_samples(frames["train"])
+        probes = [
+            {
+                "photo_id": r["photo_id"],
+                "embedding": r["normalized_embedding"].tolist(),
+                "start": item.get("starting_settings"),
+                "metadata": _starting_metadata(r, item["starting_settings"])
+                if isinstance(item.get("starting_settings"), dict)
+                else {},
+            }
+            for split in ("validation", "test")
+            for item, r in frames[split]
+        ]
+        frozen = run_frozen_reference(
+            baseline_checkout, samples, frames["train"], probes, seed
+        )
+        frozen.update(
+            manifest_fingerprint=fingerprint,
+            training_fingerprint=report["training_fingerprint"],
+        )
     if frozen is not None:
         if (
             frozen.get("manifest_fingerprint") != fingerprint
@@ -477,17 +660,20 @@ def evaluate_shoots(
         predictions["frozen"] = results["test"]
         report["candidates"]["frozen"] = {
             "build": frozen["build"],
+            "test_shoots": {
+                shoot: _summary(
+                    [r for r in results["test"] if r["shoot"] == shoot], scales
+                )
+                for shoot in sorted({r["shoot"] for r in results["test"]})
+            },
             "test": _summary(results["test"], scales),
             "validation": _summary(results["validation"], scales),
         }
     # Preselect using the earlier validation shoot; held-out metrics never enter the decision.
-    target_coverage = manifest.get("target_coverage", 0.5)
-    if not isinstance(target_coverage, (float, int)) or not 0 < target_coverage <= 1:
-        raise ValueError("target_coverage must be in (0, 1]")
     qualifying = {}
     for name in candidates:
         result = report["candidates"][name]
-        validation = result["validation"]
+        validation = result["calibration"]["validation"]
         families = validation["fidelity"]["per_family"].values()
         if validation["coverage"] >= target_coverage and families:
             qualifying[name] = float(np.mean([f["normalized_rmse"] for f in families]))
