@@ -282,7 +282,7 @@
 "$$$/StyleAI/Onboarding/Step1Title" = "Start the StyleAI Service (Required)"
 "$$$/StyleAI/Onboarding/Step2Desc" = "SigLIP2 analyzes photos offline. Its full download is about 9.1 GB. Allow at least 12 GB free on the drive that stores your model cache."
 "$$$/StyleAI/Onboarding/Step2Title" = "Install the Vision Model (Required)"
-"$$$/StyleAI/Onboarding/Step3Desc" = "For generated metadata, choose Ollama, LM Studio, Magnitude, llama.cpp, MLX-VLM, or AX Engine under Local metadata API in Plug-in Manager. For AX Engine, set the AX model folder there."
+"$$$/StyleAI/Onboarding/Step3Desc" = "For generated metadata, choose your local runtime under Local metadata API in Plug-in Manager. For AX Engine, set the AX model folder there."
 "$$$/StyleAI/Onboarding/Step3Title" = "Optional: Add Local AI Metadata"
 "$$$/StyleAI/Onboarding/WizardTitle" = "StyleAI Setup"
 "$$$/StyleAI/PluginInfo/AboutText" = "StyleAI is local-first software built with open-source libraries and models."

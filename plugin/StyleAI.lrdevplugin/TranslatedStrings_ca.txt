@@ -282,7 +282,7 @@
 "$$$/StyleAI/Onboarding/Step1Title" = "Inicieu el servei StyleAI (obligatori)"
 "$$$/StyleAI/Onboarding/Step2Desc" = "SigLIP2 analitza les fotos sense connexió. La descàrrega completa és d’uns 9,1 GB. Deixeu almenys 12 GB lliures al disc on es desa la memòria cau dels models."
 "$$$/StyleAI/Onboarding/Step2Title" = "Instal·leu el model de visió (obligatori)"
-"$$$/StyleAI/Onboarding/Step3Desc" = "Per generar metadades, trieu Ollama, LM Studio, Magnitude, llama.cpp, MLX-VLM o AX Engine a Local metadata API, al gestor de connectors. Per a AX Engine, indiqueu-hi també la carpeta dels models AX."
+"$$$/StyleAI/Onboarding/Step3Desc" = "Per generar metadades, trieu el motor local a Local metadata API, al gestor de connectors. Per a AX Engine, indiqueu-hi també la carpeta dels models AX."
 "$$$/StyleAI/Onboarding/Step3Title" = "Opcional: afegiu metadades locals d’IA"
 "$$$/StyleAI/Onboarding/WizardTitle" = "Configuració StyleAI"
 "$$$/StyleAI/PluginInfo/AboutText" = "StyleAI és un programari local creat amb biblioteques i models de codi obert."

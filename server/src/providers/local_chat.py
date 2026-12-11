@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import cache
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 
 import requests
 
@@ -197,11 +199,48 @@ class LocalChatProvider(LLMProviderBase):
             )
 
 
-# Separate loopback ports allow the two standalone servers to run together.
+@dataclass(frozen=True)
+class ChatRuntime:
+    """OpenAI chat transport is shared. Model catalog capabilities vary by server."""
+
+    label: str
+    port: int
+    prefix: str = ""
+    loaded_only: bool = False
+    local_owner: str | None = None
+    missing_modalities: Literal[
+        "exclude", "preloaded", "single_props", "matched_props"
+    ] = "exclude"
+
+    def admits_card(self, card: dict) -> bool:
+        model_id = card.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return False
+        if self.loaded_only and card.get("loaded") is not True:
+            return False
+        if self.local_owner:
+            return (
+                card.get("owned_by") == self.local_owner
+                and not model_id.strip().lower().startswith("external::")
+                and not card.get("alias_for")
+                and card.get("task") in (None, "chat", "image-text-to-text")
+            )
+        return True
+
+
 LOCAL_CHAT_SERVERS = {
-    "magnitude": ("Magnitude", "http://127.0.0.1:10100/inference"),
-    "llamacpp": ("llama.cpp", "http://127.0.0.1:8080"),
-    "mlxvlm": ("MLX-VLM", "http://127.0.0.1:8081"),
+    "magnitude": ChatRuntime("Magnitude", 10100, "/inference"),
+    "llamacpp": ChatRuntime("llama.cpp", 8080, missing_modalities="single_props"),
+    "mlxvlm": ChatRuntime(
+        "MLX-VLM", 8081, loaded_only=True, missing_modalities="preloaded"
+    ),
+    "unsloth": ChatRuntime(
+        "Unsloth Desktop",
+        8888,
+        loaded_only=True,
+        local_owner="unsloth-studio",
+        missing_modalities="matched_props",
+    ),
 }
 
 
@@ -209,8 +248,11 @@ class ExternalVisionProvider(LocalChatProvider):
     """A user-managed runtime. StyleAI never starts it or loads arbitrary model IDs."""
 
     def __init__(self, provider: str):
-        super().__init__(*LOCAL_CHAT_SERVERS[provider])
-        self.provider = provider
+        self.runtime = LOCAL_CHAT_SERVERS[provider]
+        super().__init__(
+            self.runtime.label,
+            f"http://127.0.0.1:{self.runtime.port}{self.runtime.prefix}",
+        )
 
     def is_available(self) -> bool:
         try:
@@ -222,35 +264,46 @@ class ExternalVisionProvider(LocalChatProvider):
         return self._request_json("GET", "/v1/models", timeout=(2.0, 5.0))
 
     def list_available_models(self) -> list[str]:
-        cards = self._catalog().get("data") or []
+        cards = self._catalog().get("data")
+        if not isinstance(cards, list):
+            return []
+
+        @cache
+        def props():
+            return self._request_json("GET", "/props", timeout=(2.0, 5.0))
+
         models = []
         for card in cards:
-            if (
-                not isinstance(card, dict)
-                or not isinstance(card.get("id"), str)
-                or not card["id"]
-            ):
+            if not isinstance(card, dict) or not self.runtime.admits_card(card):
                 continue
             architecture = card.get("architecture", {})
             if not isinstance(architecture, dict):
                 continue
-            inputs = architecture.get("input_modalities")
             outputs = architecture.get("output_modalities")
-            if self.provider == "mlxvlm" and card.get("loaded") is not True:
+            if outputs is not None and not (
+                isinstance(outputs, list) and "text" in outputs
+            ):
                 continue
+            inputs = architecture.get("input_modalities")
             if inputs is not None:
                 vision = isinstance(inputs, list) and "image" in inputs
-            elif self.provider == "mlxvlm":
-                # Its catalog exposes residency but no input modalities. The user
-                # preloads a vision model. Every completion must include an image.
-                vision = True
-            elif self.provider == "llamacpp" and len(cards) == 1:
-                # Older single-model llama-server builds expose vision in /props.
-                props = self._request_json("GET", "/props", timeout=(2.0, 5.0))
-                vision = (props.get("modalities") or {}).get("vision") is True
             else:
-                vision = False
-            if vision and (outputs is None or "text" in outputs):
+                fallback = self.runtime.missing_modalities
+                vision = fallback == "preloaded"
+                if (
+                    fallback == "single_props" and len(cards) == 1
+                ) or fallback == "matched_props":
+                    info = props()
+                    modalities = info.get("modalities")
+                    vision = (
+                        isinstance(modalities, dict)
+                        and modalities.get("vision") is True
+                        and (
+                            fallback == "single_props"
+                            or info.get("model_path") == card["id"]
+                        )
+                    )
+            if vision and card["id"] not in models:
                 models.append(card["id"])
         return models
 

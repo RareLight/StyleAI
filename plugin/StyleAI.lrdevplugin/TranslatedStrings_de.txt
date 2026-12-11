@@ -282,7 +282,7 @@
 "$$$/StyleAI/Onboarding/Step1Title" = "Step 1: Initialize Local ML Server (Required)"
 "$$$/StyleAI/Onboarding/Step2Desc" = "SigLIP2 analysiert Fotos offline. Der vollständige Download ist etwa 9,1 GB groß. Halten Sie auf dem Laufwerk für den Modellcache mindestens 12 GB frei."
 "$$$/StyleAI/Onboarding/Step2Title" = "Step 2: Download AI Editing Engine (Required)"
-"$$$/StyleAI/Onboarding/Step3Desc" = "Wählen Sie zum Erzeugen von Metadaten im Zusatzmodul-Manager unter Local metadata API Ollama, LM Studio, Magnitude, llama.cpp, MLX-VLM oder AX Engine aus. Geben Sie für AX Engine dort auch den AX-Modellordner an."
+"$$$/StyleAI/Onboarding/Step3Desc" = "Wählen Sie zum Erzeugen von Metadaten im Zusatzmodul-Manager unter Local metadata API Ihre lokale Laufzeitumgebung aus. Geben Sie für AX Engine dort auch den AX-Modellordner an."
 "$$$/StyleAI/Onboarding/Step3Title" = "Optional: Lokale KI-Metadaten hinzufügen"
 "$$$/StyleAI/Onboarding/WizardTitle" = "StyleAI Einrichtung"
 "$$$/StyleAI/PluginInfo/AboutText" = "StyleAI is local-first software built with open-source libraries and models."

@@ -52,6 +52,7 @@ def test_constructor_registers_all_providers(service):
         "magnitude",
         "llamacpp",
         "mlxvlm",
+        "unsloth",
     }
     for name in ("ollama", "lmstudio", "axengine"):
         assert service.provider_status[name] == "available"

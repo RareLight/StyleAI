@@ -13,7 +13,7 @@ function SettingsManager.initializeDefaults()
 			provider = string.match(prefs.modelKey, "^([^:]+)::")
 		end
 		prefs.activeMetadataProvider = Defaults.defaultMetadataProvider
-		for _, item in ipairs(Defaults.metadataProviderItems) do
+		for _, item in ipairs(prefs.metadataProviderItems or Defaults.metadataProviderItems) do
 			if item.value == provider then
 				prefs.activeMetadataProvider = provider
 				break

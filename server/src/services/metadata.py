@@ -23,9 +23,14 @@ import threading
 
 _inference_lock = threading.Lock()
 
-SUPPORTED_METADATA_PROVIDERS = frozenset(
-    {"disabled", "ollama", "lmstudio", "axengine", *LOCAL_CHAT_SERVERS}
-)
+METADATA_PROVIDER_LABELS = {
+    "disabled": "Disabled",
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+    "axengine": "AX Engine",
+    **{key: runtime.label for key, runtime in LOCAL_CHAT_SERVERS.items()},
+}
+SUPPORTED_METADATA_PROVIDERS = frozenset(METADATA_PROVIDER_LABELS)
 
 
 class AnalysisService:

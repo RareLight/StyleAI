@@ -1,4 +1,4 @@
-"""Offline checks for the three user-managed vision servers."""
+"""Offline checks for user-managed vision servers."""
 
 import base64
 import io
@@ -30,6 +30,12 @@ TEXT = {"input_modalities": ["text"], "output_modalities": ["text"]}
             "http://127.0.0.1:8080/v1",
             {"architecture": VISION},
             {"architecture": TEXT},
+        ),
+        (
+            "unsloth",
+            "http://127.0.0.1:8888/v1",
+            {"owned_by": "unsloth-studio", "loaded": True, "architecture": VISION},
+            {"owned_by": "unsloth-studio", "loaded": False, "architecture": VISION},
         ),
         ("mlxvlm", "http://127.0.0.1:8081/v1", {"loaded": True}, {"loaded": False}),
     ],
@@ -130,3 +136,45 @@ def test_older_single_model_llama_server(mocker, vision, expected):
     )
     assert provider.list_available_models() == expected
     assert fetch.call_args.args == ("GET", "/props")
+
+
+def test_unsloth_props_bound_to_resident_local_model(mocker):
+    provider = ExternalVisionProvider("unsloth")
+    resident = {"owned_by": "unsloth-studio", "loaded": True}
+    cards = [
+        {**resident, "id": "main"},
+        {**resident, "id": "second"},
+        {**resident, "id": "unloaded", "loaded": False, "architecture": VISION},
+        {**resident, "id": "alias", "alias_for": "main", "architecture": VISION},
+        {**resident, "id": "external::upstream::vision", "architecture": VISION},
+        {**resident, "id": "foreign", "owned_by": "connection", "architecture": VISION},
+        {**resident, "id": "tts", "task": "text-to-speech", "architecture": VISION},
+        {**resident, "id": "text", "architecture": TEXT},
+    ]
+
+    def serve(method, path, **kwargs):
+        if path == "/v1/models":
+            return {"data": cards}
+        assert (method, path) == ("GET", "/props")
+        return {"model_path": "main", "modalities": {"vision": True}}
+
+    fetch = mocker.patch.object(provider, "_request_json", side_effect=serve)
+    assert provider.list_available_models() == ["main"]
+    assert fetch.call_count == 2
+    cards[0]["loaded"] = False
+    with pytest.raises(ValueError, match="available"):
+        provider._resolve_model("main")
+
+
+@pytest.mark.parametrize("status", [401, 302])
+def test_unsloth_inaccessible_catalog_never_sends_photo(mocker, status):
+    provider = ExternalVisionProvider("unsloth")
+    response = Response()
+    response.status_code = status
+    response._content = b"{}"
+    response._content_consumed = True
+    fetch = mocker.patch.object(provider.session, "request", return_value=response)
+    assert not provider.is_available()
+    with pytest.raises(RuntimeError):
+        provider._resolve_model("main")
+    assert all(call.args[0] == "GET" for call in fetch.call_args_list)
