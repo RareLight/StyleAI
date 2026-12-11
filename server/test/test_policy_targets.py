@@ -216,3 +216,24 @@ def test_absolute_target_rejects_invalid_crop_geometry():
 
     with pytest.raises(ValueError, match="crop left"):
         target.validate()
+
+
+def test_absent_and_explicit_neutral_crop_agree_in_dense_matrix():
+    from services.policy_targets import (
+        CROP_NEUTRAL,
+        default_flat_target_value,
+        valid_crop_rectangle,
+    )
+
+    fields = ["crop_" + key for key in CROP_NEUTRAL]
+    absent, explicit = [
+        flatten_absolute_target(row, include_applicability=True)
+        for row in ({}, {"crop": CROP_NEUTRAL})
+    ]
+    assert [absent.get(k, default_flat_target_value(k)) for k in fields] == [
+        explicit[k] for k in fields
+    ]
+    assert absent["crop_is_applied"] == explicit["crop_is_applied"] == 0
+    assert valid_crop_rectangle({"top": 0.2}) and not valid_crop_rectangle(
+        {"right": -1}
+    )

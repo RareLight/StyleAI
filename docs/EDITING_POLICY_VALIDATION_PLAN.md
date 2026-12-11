@@ -141,3 +141,25 @@ PY
 ```
 
 </details>
+
+## Running the candidate comparison
+
+The implementation on `local-runtimes` corrects the crop defaults, PLS weights and ridge solve on the ordinary rebuild path. The shoot benchmark compares six configurations (corrected reference, median preset, ridge search, conditional geometry, tonal distances alone and combined distances). The alternatives are evaluation candidates pending the Mac review above.
+
+Create a local JSON manifest with a `photos` array. Each entry references a verified training example in the isolated evaluation catalog. Include every reviewed source in that catalog for offline scoring. Keep the holdouts out of production training when doing the separate Lightroom A/B review.
+
+```json
+{"photos":[{"photo_id":"catalog-photo-123","source_id":"original-raw-123","shoot_id":"session-01","capture_time":1794009600,"starting_settings":{"CameraProfile":"Adobe Color","HDREditMode":false},"intent":"warm-color"}]}
+```
+
+To generate an editable draft from capture times, pass `--suggest-shoots /path/to/new-manifest.json` with the same database argument. Review boundaries and add independently recorded pre-edit settings. Use Unix seconds, a shared source ID for virtual copies, and optionally a shared `burst_id`. Supply the actual pre-edit Lightroom settings and camera profile/HDR state. An omitted `starting_settings` is counted as unknown. Intent is optional and used only to score assignments. Use separate shoots for training, validation and the final holdout. Include at least two earlier training shoots to exercise grouped estimator tuning. The offline evaluator scores the latest shoot(s) and writes aggregate JSON without activating a generation.
+
+```sh
+cd server
+uv run python scripts/evaluate_catalog_policies.py --db-path "/path/to/test-catalog/styleai.db" \
+  --shoot-manifest "/path/to/shoots.json" --holdout-shoots 1 --output "/tmp/styleai-shoots.json"
+```
+
+For a frozen comparison, pass `--frozen-report /path/to/baseline.json`. The file must identify the baseline `build`, copy the report's `manifest_fingerprint` and `training_fingerprint`, and include a `predictions` object keyed by every validation and final photo ID. Each value contains either `abstention_reason` or the baseline's applied `recipe`, effective rendering state (`effective_state`), `policy_id`, `confidence`, and `entropy`. Capture those outputs with the baseline trained on the same earlier shoots. An optional `intent_by_policy` maps baseline policy IDs to training-set labels.
+
+Run `python server/scripts/benchmark_policy_shoots.py --width 1152 --examples 100` for a synthetic end-to-end check. At seed 17 all six configurations admitted 20 of 20 final photos. The corrected reference scored 0.0802 normalized RMSE, the tuned search 0.0810, and the median preset 0.3495. These figures check execution and scoring. A decision about photographic preference requires the Lightroom comparison above.

@@ -54,6 +54,22 @@ def main() -> int:
         action="store_true",
         help="Include local photo IDs for the 20 worst predicted examples.",
     )
+    parser.add_argument(
+        "--shoot-manifest",
+        type=Path,
+        help="Local JSON manifest for chronological whole-shoot comparisons",
+    )
+    parser.add_argument("--holdout-shoots", type=int, default=1)
+    parser.add_argument(
+        "--suggest-shoots",
+        type=Path,
+        help="Write a draft shoot manifest to a new file and exit",
+    )
+    parser.add_argument(
+        "--frozen-report",
+        type=Path,
+        help="Optional fixed baseline recipes from the same training set and split",
+    )
     args = parser.parse_args()
 
     database_path = args.db_path.expanduser().resolve()
@@ -73,6 +89,34 @@ def main() -> int:
     finally:
         sys.argv = original_argv
     raw_examples = training.list_training_examples_with_embeddings()
+    if args.suggest_shoots:
+        from services.policy_shoot_evaluation import suggest_manifest
+
+        with args.suggest_shoots.open("x", encoding="utf-8") as out:
+            json.dump(suggest_manifest(raw_examples), out, indent=2)
+        return 0
+    if args.shoot_manifest:
+        from services.policy_shoot_evaluation import evaluate_shoots
+
+        manifest = json.loads(args.shoot_manifest.read_text(encoding="utf-8"))
+        report = evaluate_shoots(
+            raw_examples,
+            manifest,
+            holdouts=args.holdout_shoots,
+            seed=args.seed,
+            frozen=json.loads(args.frozen_report.read_text())
+            if args.frozen_report
+            else None,
+        )
+        output = (
+            args.output
+            or database_path
+            / "evaluation_reports"
+            / f"shoots-{report['manifest_fingerprint'][:12]}.json"
+        )
+        _atomic_json(output, report)
+        print(f"Shoot evaluation report: {output}")
+        return 0
     report = evaluate_catalog_training_examples(
         raw_examples,
         requested_folds=args.folds,

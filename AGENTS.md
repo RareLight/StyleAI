@@ -181,7 +181,7 @@ Keep English, Catalan, German, Spanish, and French synchronized.
   stable held-out improvement. A local corrector uses at most 100 neighbors
   within cosine distance `0.15` and abstains on sparse/high-variance evidence.
 - Clamp every prediction to Lightroom-safe and learned target bounds. Missing
-  targets use linear defaults (crop `1.0`, color blend `50.0`, linear curves);
+  targets use linear defaults (crop left/top `0`, right/bottom `1`, color blend `50.0`, linear curves);
   categorical white balance requires probability `>=0.7`.
 - Profile/HDR Suggest and Auto have separate gates. Auto requires
   burst-preserving cross-fitted precision/uncertainty, camera compatibility,

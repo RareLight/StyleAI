@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import math
@@ -35,7 +36,12 @@ from .policy_insights import (
     discover_open_vocabulary_descriptors,
 )
 from .policy_local import LocalResidualCorrector
-from .policy_models import EstimatorFactory, default_estimator_factories
+from .policy_models import (
+    ReducedRankRidge,
+    WeightedTargetMedian,
+    EstimatorFactory,
+    default_estimator_factories,
+)
 from .photo_constraints import is_stitched_panorama
 from .policy_recommendations import (
     PolicyCandidate,
@@ -48,6 +54,8 @@ from .policy_targets import (
     AbsoluteTarget,
     default_flat_target_value,
     flatten_absolute_target,
+    valid_crop_rectangle,
+    CROP_NEUTRAL,
     interpolate_absolute_target,
     unflatten_absolute_target,
 )
@@ -59,7 +67,7 @@ from .rendering_state import (
 )
 
 
-POLICY_ALGORITHM_VERSION = "editing-policy-v2.7"
+POLICY_ALGORITHM_VERSION = "editing-policy-v2.8"
 MIN_PARTITION_EXAMPLES = 12
 MAX_POLICIES_PER_PARTITION = 4
 # Policy-count validation is a guard against unnecessary expert proliferation,
@@ -121,6 +129,7 @@ class PartitionPolicyArtifact:
     example_count: int
     estimator_name: str
     validation: dict[str, Any]
+    geometry_models: list[dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -425,6 +434,9 @@ def _cross_validated_estimator(
     targets: np.ndarray,
     groups: np.ndarray,
     weights: np.ndarray,
+    *,
+    tune_ridge: bool = False,
+    cancel_requested=None,
 ) -> tuple[str, EstimatorFactory, dict[str, Any]]:
     """Select a production expert on burst-safe held-out examples.
 
@@ -470,7 +482,20 @@ def _cross_validated_estimator(
     folds = list(GroupKFold(n_splits=fold_count).split(source, groups=groups))
     scales = np.maximum(np.ptp(targets, axis=0), 1e-6)
     scores: dict[str, dict[str, float | int]] = {}
+    ridge_options = {}
+    if tune_ridge:
+        rank_limit = min(
+            source.shape[1], targets.shape[1], min(len(tr) - 1 for tr, _ in folds)
+        )
+        for alpha in (0.1, 1.0, 10.0):
+            for rank in sorted({min(3, rank_limit), min(6, rank_limit), rank_limit}):
+                name = f"ridge_a{alpha:g}_r{rank}"
+                candidates[name] = partial(ReducedRankRidge, alpha=alpha, rank=rank)
+                ridge_options[name] = {"alpha": alpha, "rank": rank}
     for name, factory in candidates.items():
+        if cancel_requested and cancel_requested():
+            raise InterruptedError("editing-policy validation canceled")
+        fold_scores = []
         predictions = np.zeros_like(targets)
         failed = False
         parameter_count = 0
@@ -482,6 +507,20 @@ def _cross_validated_estimator(
                     sample_weight=weights[train_indices],
                 )
                 predictions[test_indices] = estimator.predict(source[test_indices])
+                train_scale = np.maximum(np.ptp(targets[train_indices], axis=0), 1e-6)
+                fold_scores.append(
+                    float(
+                        np.sqrt(
+                            np.mean(
+                                (
+                                    (predictions[test_indices] - targets[test_indices])
+                                    / train_scale
+                                )
+                                ** 2
+                            )
+                        )
+                    )
+                )
                 parameter_count = max(
                     parameter_count,
                     int(getattr(estimator, "parameter_count_", 0)),
@@ -496,6 +535,8 @@ def _cross_validated_estimator(
         )
         scores[name] = {
             "normalized_rmse": normalized_rmse,
+            "fold_errors": fold_scores,
+            **ridge_options.get(name, {}),
             "parameter_count": parameter_count,
         }
     if not scores:
@@ -509,10 +550,29 @@ def _cross_validated_estimator(
                 item,
             ),
         )
+    if tune_ridge and scores:
+        best = min(scores, key=lambda key: np.mean(scores[key]["fold_errors"]))
+        errors = scores[best]["fold_errors"]
+        cutoff = np.mean(errors) + np.std(errors, ddof=1) / np.sqrt(len(errors))
+        eligible = [
+            key for key in scores if np.mean(scores[key]["fold_errors"]) <= cutoff
+        ]
+        name = min(
+            eligible,
+            key=lambda key: (
+                scores[key]["parameter_count"],
+                scores[key].get("rank", targets.shape[1]),
+                -scores[key].get("alpha", 0),
+                np.mean(scores[key]["fold_errors"]),
+                key,
+            ),
+        )
     return (
         name,
         candidates[name],
         {
+            "feature_width": source.shape[1],
+            "effective_support": float(weights.sum() ** 2 / (weights @ weights)),
             "selected_estimator": name,
             "fold_count": fold_count,
             "candidates": scores,
@@ -657,6 +717,8 @@ def _cross_validated_policy_count(
     *,
     expert_factory: EstimatorFactory,
     seed: int,
+    feature_names=(),
+    tone_weight: float = 0,
 ) -> tuple[int, dict[str, Any]]:
     full_example_count = len(source)
     validation_indices = _bounded_group_sample(groups)
@@ -708,6 +770,10 @@ def _cross_validated_policy_count(
                     gate_feature_indices=gate_feature_indices,
                     initial_labels=initial_labels,
                 )
+                if tone_weight:
+                    model.fit_tone_gate(
+                        source[train_indices], feature_names, tone_weight
+                    )
                 predictions[test_indices] = model.predict(source[test_indices])
                 ambiguous += sum(
                     assignment.ambiguous
@@ -818,6 +884,11 @@ def _fit_partition(
     *,
     generation_id: str,
     seed: int,
+    tune_ridge: bool = False,
+    median_only: bool = False,
+    tone_weight: float = 0.0,
+    conditional_geometry: bool = False,
+    cancel_requested=None,
 ) -> PartitionPolicyArtifact:
     feature_names = rows[0]["feature_names"]
     if any(row["feature_names"] != feature_names for row in rows):
@@ -834,7 +905,12 @@ def _fit_partition(
         ],
         dtype=np.float64,
     )
-    groups = np.asarray([row.get("burst_group_id") or row["photo_id"] for row in rows])
+    groups = np.asarray(
+        [
+            row.get("validation_group") or row.get("burst_group_id") or row["photo_id"]
+            for row in rows
+        ]
+    )
     gate_feature_indices = np.asarray(
         [
             index
@@ -843,23 +919,35 @@ def _fit_partition(
         ],
         dtype=np.int64,
     )
-    estimator_name, estimator_factory, estimator_validation = (
-        _cross_validated_estimator(
+    if median_only:
+        estimator_name, estimator_factory = (
+            "weighted_target_median",
+            WeightedTargetMedian,
+        )
+        estimator_validation = {"selected_estimator": estimator_name}
+        policy_count, validation = 1, {"selected_policy_count": 1}
+    else:
+        estimator_name, estimator_factory, estimator_validation = (
+            _cross_validated_estimator(
+                source,
+                targets,
+                groups,
+                weights,
+                tune_ridge=tune_ridge,
+                cancel_requested=cancel_requested,
+            )
+        )
+        policy_count, validation = _cross_validated_policy_count(
             source,
             targets,
             groups,
             weights,
+            gate_feature_indices,
+            expert_factory=estimator_factory,
+            seed=seed,
+            feature_names=feature_names,
+            tone_weight=tone_weight,
         )
-    )
-    policy_count, validation = _cross_validated_policy_count(
-        source,
-        targets,
-        groups,
-        weights,
-        gate_feature_indices,
-        expert_factory=estimator_factory,
-        seed=seed,
-    )
     validation["estimator_selection"] = estimator_validation
     initial_labels = (
         _cross_fitted_residual_labels(
@@ -889,6 +977,8 @@ def _fit_partition(
     )
     _canonicalize_components(mixture, targets, weights)
     responsibilities = mixture.training_responsibilities_
+    if tone_weight:
+        mixture.fit_tone_gate(source, feature_names, tone_weight)
     categories = [row["categories"] for row in rows]
     embedding_matrix = np.stack([row["normalized_embedding"] for row in rows])
     hard_labels = np.argmax(responsibilities, axis=1)
@@ -929,7 +1019,9 @@ def _fit_partition(
             hard_labels[local_fit_indices] == policy_index
         )
         local_member_indices = local_fit_indices[local_member_positions]
-        if len(local_member_indices) >= 24:
+        if median_only:
+            calibrator.offsets_.clear()
+        if not median_only and len(local_member_indices) >= 24:
             try:
                 local_residuals = _cross_fitted_calibrator_residuals(
                     source[local_fit_indices],
@@ -1052,7 +1144,7 @@ def _fit_partition(
                 for index in np.flatnonzero(hard_labels == policy_index)
             ]
         )
-    return PartitionPolicyArtifact(
+    artifact = PartitionPolicyArtifact(
         generation_id=generation_id,
         partition_key=rows[0]["partition_key"],
         camera_profile=_normalized_profile(rows[0]["metadata"].get("camera_profile")),
@@ -1073,6 +1165,38 @@ def _fit_partition(
         estimator_name=estimator_name,
         validation=validation,
     )
+
+    if conditional_geometry:
+        artifact.geometry_models = []
+        for idx in range(policy_count):
+            models = {}
+            for label, fields in (
+                ("crop", tuple("crop_" + key for key in CROP_NEUTRAL)),
+                ("rotation", ("crop_angle",)),
+            ):
+                members = [
+                    i
+                    for i, row in enumerate(rows)
+                    if hard_labels[i] == idx
+                    and row["flat_target"].get(label + "_is_applied") == 1
+                    and all(key in row["flat_target"] for key in fields)
+                    and valid_crop_rectangle(row["canonical_target"].get("crop", {}))
+                ]
+                if len(members) >= MIN_PARTITION_EXAMPLES:
+                    y = np.asarray(
+                        [
+                            [rows[i]["flat_target"][key] for key in fields]
+                            for i in members
+                        ]
+                    )
+                    models[label] = (
+                        fields,
+                        estimator_factory().fit(
+                            source[members], y, sample_weight=weights[members]
+                        ),
+                    )
+            artifact.geometry_models.append(models)
+    return artifact
 
 
 def _artifact_directory(generation_id: str) -> str:
@@ -1158,6 +1282,7 @@ def rebuild_active_generation(
                 weights,
                 generation_id=generation_id,
                 seed=seed + partition_index * 100,
+                cancel_requested=cancel_requested,
             )
             check_canceled()
             artifacts.append(artifact)
@@ -1883,6 +2008,35 @@ def predict_absolute_edit(
         if generation_id
         else _load_active_artifacts()
     )
+    return predict_with_artifacts(
+        artifacts,
+        _load_generation_rendering_selector(generation_id),
+        embedding=embedding,
+        metadata=metadata,
+        current_settings=current_settings,
+        strength=strength,
+        policy_override=policy_override,
+        profile_mode=profile_mode,
+        hdr_mode=hdr_mode,
+        source_provenance=source_provenance,
+        custom_names=_custom_policy_names,
+    )
+
+
+def predict_with_artifacts(
+    artifacts,
+    selector,
+    *,
+    embedding,
+    metadata,
+    current_settings,
+    strength=1.0,
+    policy_override=None,
+    profile_mode="suggest",
+    hdr_mode="suggest",
+    source_provenance="unknown",
+    custom_names=dict,
+):
     current_state = rendering_state_from_metadata(metadata)
     rendering_intent = {
         "schema_version": "rendering-state-v1",
@@ -1899,7 +2053,6 @@ def predict_absolute_edit(
         "hdr_entropy": 1.0,
         "abstention_reason": "selector_unavailable",
     }
-    selector = _load_generation_rendering_selector(generation_id)
     if selector is not None and (profile_mode != "off" or hdr_mode != "off"):
         rendering_intent = selector.select(
             embedding=embedding,
@@ -1953,6 +2106,24 @@ def predict_absolute_edit(
         return None
     policy_index = artifact_prediction.policy_index
     target = unflatten_absolute_target(artifact_prediction.flat_target)
+    canonical_current = training_service.normalize_develop_settings_for_style(
+        current_settings or {}
+    )
+
+    def omit_invalid_geometry(recipe):
+        crop = recipe.get("crop", {})
+        if any(key in crop for key in CROP_NEUTRAL) and not valid_crop_rectangle(
+            {**canonical_current.get("crop", {}), **crop}
+        ):
+            for key in CROP_NEUTRAL:
+                crop.pop(key, None)
+            if not crop:
+                del recipe["crop"]
+            rendering_intent["geometry_abstention_reason"] = (
+                "invalid_predicted_rectangle"
+            )
+
+    omit_invalid_geometry(target)
     absolute_target = AbsoluteTarget(
         schema_version=TARGET_SCHEMA_VERSION,
         process_version=str(metadata.get("process_version") or "Version 6"),
@@ -1960,18 +2131,16 @@ def predict_absolute_edit(
         modeled_paths=artifact.target_keys,
     )
     absolute_target.validate()
-    canonical_current = training_service.normalize_develop_settings_for_style(
-        current_settings or {}
-    )
     applied = interpolate_absolute_target(
         canonical_current,
         absolute_target,
         strength=strength,
     )
+    omit_invalid_geometry(applied)
     return PolicyPrediction(
         generation_id=artifact.generation_id,
         policy_id=artifact.policy_ids[policy_index],
-        policy_name=_custom_policy_names().get(
+        policy_name=custom_names().get(
             artifact.policy_ids[policy_index],
             artifact.policy_names[policy_index],
         ),
@@ -2045,6 +2214,19 @@ def predict_partition_artifact(
     for target_index, key in enumerate(artifact.target_keys):
         lower, upper = artifact.slider_bounds[policy_index][key]
         flat_prediction[key] = float(np.clip(predicted[target_index], lower, upper))
+    if artifact.geometry_models is not None:
+        models = artifact.geometry_models[policy_index]
+        for label in ("crop", "rotation"):
+            if label not in models:
+                flat_prediction[label + "_is_applied"] = 0.0
+                continue
+            fields, model = models[label]
+            for key, value in zip(
+                fields, model.predict(source[None, :])[0], strict=True
+            ):
+                flat_prediction[key] = float(
+                    np.clip(value, *artifact.slider_bounds[policy_index][key])
+                )
     return PartitionArtifactPrediction(
         policy_index=policy_index,
         confidence=float(confidence),

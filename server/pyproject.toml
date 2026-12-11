@@ -19,6 +19,7 @@ dependencies = [
     "requests>=2.33.1",
     "safetensors>=0.7.0",
     "scikit-learn>=1.8.0",
+    "scipy",
     "timm>=1.0.26",
     "tokenizers>=0.22.0",
     "torch>=2.11.0",

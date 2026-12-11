@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Any, Callable, Protocol, Self
 
 import numpy as np
-from sklearn.cross_decomposition import PLSRegression
+from scipy.linalg import cho_factor, cho_solve
 from sklearn.kernel_approximation import RBFSampler
 from sklearn.linear_model import MultiTaskElasticNet, Ridge
 
@@ -169,20 +169,23 @@ class ReducedRankRidge:
         weighted_target = normalized_target * root_weights
 
         n_examples, n_features = weighted_source.shape
-        if n_features <= n_examples:
-            gram = weighted_source.T @ weighted_source
-            gram.flat[:: n_features + 1] += self.alpha
-            full_coefficients = np.linalg.pinv(gram) @ (
-                weighted_source.T @ weighted_target
-            )
+        primal = n_features <= n_examples
+        design = weighted_source if primal else weighted_source.T
+        gram = design.T @ design
+        gram.flat[:: len(gram) + 1] += self.alpha
+        rhs = weighted_source.T @ weighted_target if primal else weighted_target
+        self.solver_ = "pseudoinverse"
+        if self.alpha > 0:
+            try:
+                solution = cho_solve(
+                    cho_factor(gram, check_finite=False), rhs, check_finite=False
+                )
+                self.solver_ = "cholesky"
+            except np.linalg.LinAlgError:
+                solution = np.linalg.pinv(gram) @ rhs
         else:
-            # The dual form avoids a large feature-by-feature inverse when
-            # SigLIP embeddings outnumber the available training examples.
-            gram = weighted_source @ weighted_source.T
-            gram.flat[:: n_examples + 1] += self.alpha
-            full_coefficients = weighted_source.T @ (
-                np.linalg.pinv(gram) @ weighted_target
-            )
+            solution = np.linalg.pinv(gram) @ rhs
+        full_coefficients = solution if primal else weighted_source.T @ solution
 
         maximum_rank = min(
             full_coefficients.shape[0],
@@ -229,31 +232,42 @@ class WeightedPLS:
         )
         self.standardizer_ = _WeightedStandardizer()
         self.standardizer_.fit(source, target, weights)
-        root_weights = np.sqrt(weights)[:, np.newaxis]
-        standardized_source = self.standardizer_.transform_source(source)
-        normalized_target = self.standardizer_.transform_target(target)
-        maximum_components = min(
-            len(source) - 1,
-            source.shape[1],
-            target.shape[1],
-        )
-        self.effective_components_ = min(self.n_components, maximum_components)
-        self.model_ = PLSRegression(
-            n_components=self.effective_components_,
-            scale=False,
-            max_iter=1000,
-        )
-        self.model_.fit(
-            standardized_source * root_weights,
-            normalized_target * root_weights,
-        )
-        self.parameter_count_ = int(self.model_.coef_.size)
+        x = self.standardizer_.transform_source(source)
+        y = self.standardizer_.transform_target(target)
+        weights = weights / weights.sum()
+        directions, loadings, outputs = [], [], []
+        for _ in range(min(self.n_components, len(x) - 1, x.shape[1], y.shape[1])):
+            cross = x.T @ (weights[:, None] * y)
+            vectors, values, _ = np.linalg.svd(cross, full_matrices=False)
+            if values[0] <= 1e-12:
+                break
+            direction = vectors[:, 0]
+            score = x @ direction
+            weighted_score = weights * score
+            variance = weighted_score @ score
+            if variance <= 1e-12:
+                break
+            loading = weighted_score @ x / variance
+            output = weighted_score @ y / variance
+            directions.append(direction)
+            loadings.append(loading)
+            outputs.append(output)
+            x -= score[:, None] * loading
+            y -= score[:, None] * output
+        self.effective_components_ = len(directions)
+        self.coefficients_ = np.zeros((x.shape[1], y.shape[1]))
+        if directions:
+            v = np.column_stack(directions)
+            self.coefficients_ = (
+                v @ np.linalg.pinv(np.asarray(loadings) @ v) @ np.asarray(outputs)
+            )
+        self.parameter_count_ = self.coefficients_.size
         return self
 
     def predict(self, source_features: np.ndarray) -> np.ndarray:
         source = _validated_prediction_array(source_features)
         return self.standardizer_.inverse_target(
-            self.model_.predict(self.standardizer_.transform_source(source))
+            self.standardizer_.transform_source(source) @ self.coefficients_
         )
 
 
