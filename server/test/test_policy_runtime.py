@@ -949,6 +949,114 @@ def test_canceled_candidate_preserves_active_generation(policy_database, monkeyp
     )
 
 
+@pytest.mark.parametrize("strength", [0.5, 1.0])
+def test_invalid_crop_preserves_user_rectangle_and_independent_edits(
+    monkeypatch, strength
+):
+    example = _examples()[0]
+    row = policy_runtime._prepare_rows([example])[0]
+    artifact = SimpleNamespace(
+        feature_names=row["feature_names"],
+        generation_id="offline",
+        policy_ids=("chosen",),
+        policy_names=("Chosen",),
+        partition_key=row["partition_key"],
+        target_keys=("exposure", "crop_left", "crop_angle"),
+        example_photo_ids=[["one"]],
+    )
+    monkeypatch.setattr(
+        policy_runtime,
+        "predict_partition_artifact",
+        lambda *a, **kw: policy_runtime.PartitionArtifactPrediction(
+            0,
+            1.0,
+            0.0,
+            {
+                "crop_left": 0.85,
+                "crop_is_applied": 1.0,
+                "crop_angle": 2.0,
+                "rotation_is_applied": 1.0,
+                "exposure": 1.0,
+            },
+        ),
+    )
+    result = policy_runtime.predict_with_artifacts(
+        {row["partition_key"]: artifact},
+        None,
+        embedding=example["embedding"],
+        metadata=example["metadata"],
+        current_settings={
+            "Exposure2012": 0,
+            "CropLeft": 0.1,
+            "CropRight": 0.7,
+            "CropAngle": 0,
+        },
+        strength=strength,
+    )
+    assert result.applied["crop"] == {"angle": 2 * strength}
+    assert result.applied["exposure"] == strength
+    assert (
+        result.rendering_intent["geometry_abstention_reason"]
+        == "invalid_predicted_rectangle"
+    )
+
+
+def test_conditional_crop_uses_each_source_in_scalar_and_batch_edits(monkeypatch):
+    examples = _examples()
+    for index, example in enumerate(examples):
+        settings = {
+            "crop": {"left": 0.1 + index / 100, "right": 0.9, "top": 0.1, "bottom": 0.9}
+        }
+        example["metadata"]["canonical_settings"] = json.dumps(settings)
+    rows, weights = policy_runtime._curate_bursts(
+        policy_runtime._prepare_rows(examples)
+    )
+    artifact = policy_runtime._fit_partition(
+        rows, weights, generation_id="offline", seed=17, conditional_geometry=True
+    )
+    artifacts = {artifact.partition_key: artifact}
+    monkeypatch.setattr(
+        policy_runtime, "_load_generation_artifacts", lambda _: artifacts
+    )
+    monkeypatch.setattr(
+        policy_runtime, "_load_generation_rendering_selector", lambda _: None
+    )
+    monkeypatch.setattr(policy_runtime, "_custom_policy_names", dict)
+    queries = [
+        dict(embedding=e["embedding"], metadata=e["metadata"], current_settings={})
+        for e in (examples[0], examples[-1])
+    ]
+    scalar = [
+        policy_runtime.predict_with_artifacts(artifacts, None, **q) for q in queries
+    ]
+    batch = policy_runtime.predict_absolute_edits(queries, generation_id="offline")
+    assert scalar[0].target["crop"]["left"] < scalar[1].target["crop"]["left"]
+    for expected, actual in zip(scalar, batch, strict=True):
+        assert actual.applied["crop"] == pytest.approx(expected.applied["crop"])
+        assert actual.rendering_intent == expected.rendering_intent
+
+
+def test_override_requires_absolute_gate_support():
+    rows = policy_runtime._prepare_rows(_examples(24))
+    curated, weights = policy_runtime._curate_bursts(rows)
+    artifact = policy_runtime._fit_partition(
+        curated, weights, generation_id="offline", seed=17
+    )
+    row = rows[0]
+    distant = -row["normalized_embedding"]
+    source, _ = policy_runtime._source_row(row["metadata"], distant)
+    assert (
+        policy_runtime.predict_partition_artifact(
+            artifact,
+            source=source,
+            embedding=distant,
+            metadata=row["metadata"],
+            policy_override=artifact.policy_ids[0],
+        )
+        is None
+    )
+
+
 def test_cancel_during_estimator_fit_preserves_active_generation(
     policy_database, mocker
 ):

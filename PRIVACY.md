@@ -10,13 +10,14 @@ the same computer as Lightroom Classic.
 
 - The StyleAI service listens only on `127.0.0.1:19819`.
 - Visual analysis and learned editing use local SigLIP2/PyTorch inference.
-- Optional metadata generation connects only to Ollama, LM Studio, or AX Engine on
+- Optional metadata generation connects only to Ollama, LM Studio, AX Engine,
+  llama.cpp, MLX-VLM, or Unsloth Desktop on
   loopback. StyleAI has no cloud AI provider or API-key support.
 - StyleAI contains no analytics, usage telemetry, or advertising trackers.
 
 StyleAI can access the internet for software update checks, user-initiated
 downloads, external documentation, and initial model downloads. Those requests
-do not include catalog photos or photo metadata. Ollama and LM Studio are
+do not include catalog photos or photo metadata. Local model hosts are
 separate applications with their own configuration and policies.
 
 ## Stored data

@@ -153,3 +153,53 @@ def test_estimator_rejects_invalid_weights(weights, message):
             np.ones((10, 2)),
             sample_weight=weights,
         )
+
+
+def test_pls_weighted_replication_scale_permutation_and_constant():
+    rng = np.random.default_rng(17)
+    x, y = rng.normal(size=(40, 8)), rng.normal(size=(40, 4))
+    y[:, 1] = 17
+    w = rng.integers(1, 8, size=len(x))
+    model = WeightedPLS(n_components=3).fit(x, y, sample_weight=w)
+    for other in [
+        WeightedPLS(n_components=3).fit(x.repeat(w, axis=0), y.repeat(w, axis=0)),
+        WeightedPLS(n_components=3).fit(x[::-1], y[::-1], sample_weight=w[::-1] / 11),
+    ]:
+        np.testing.assert_allclose(
+            model.predict(x), other.predict(x), rtol=1e-7, atol=1e-9
+        )
+    np.testing.assert_allclose(model.predict(x)[:, 1], 17)
+
+
+@pytest.mark.parametrize("width,alpha", [(5, 1.0), (40, 1.0), (5, 0.0)])
+def test_ridge_solver_parity(width, alpha):
+    rng = np.random.default_rng(212)
+    x, y = rng.normal(size=(20, width)), rng.normal(size=(20, 4))
+    x[:, 1] = x[:, 0]
+    model = ReducedRankRidge(alpha=alpha).fit(x, y)
+    a, b = (
+        model.standardizer_.transform_source(x),
+        model.standardizer_.transform_target(y),
+    )
+    expected = a @ np.linalg.pinv(a.T @ a + alpha * np.eye(width)) @ a.T @ b
+    np.testing.assert_allclose(
+        model.predict(x), model.standardizer_.inverse_target(expected), atol=1e-9
+    )
+    assert model.solver_ == ("cholesky" if alpha else "pseudoinverse")
+
+
+def test_uniform_weight_pls_matches_centered_unweighted_reference_after_reload():
+    import pickle
+    from sklearn.cross_decomposition import PLSRegression
+
+    rng = np.random.default_rng(99)
+    x, y = rng.normal(size=(48, 7)), rng.normal(size=(48, 4))
+    probe = rng.normal(size=(8, 7))
+    model = WeightedPLS(n_components=3).fit(x, y)
+    scaler = model.standardizer_
+    reference = PLSRegression(n_components=3, scale=False, tol=1e-15, max_iter=5000)
+    reference.fit(scaler.transform_source(x), scaler.transform_target(y))
+    expected = scaler.inverse_target(reference.predict(scaler.transform_source(probe)))
+    np.testing.assert_allclose(
+        pickle.loads(pickle.dumps(model)).predict(probe), expected, rtol=1e-6, atol=1e-7
+    )

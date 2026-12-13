@@ -17,7 +17,7 @@ Python 3.12+ Flask/Waitress service.
 - Bind REST only to `127.0.0.1:19819`. Do not add remote service URLs, cloud AI
   providers, API keys, telemetry, or network egress for photos or metadata.
 - Generative metadata uses only open-weights models running locally through
-  Ollama, LM Studio, or AX Engine. Learned editing never depends on an LLM.
+  Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop. Learned editing never depends on an LLM.
 - One active Lightroom catalog owns one adjacent `styleai.db`. Because the path
   is `<catalog directory>/styleai.db`, each catalog must live in its own folder.
   A service process may bind to only that path, and backup database-marker
@@ -36,7 +36,7 @@ plugin/StyleAI.lrdevplugin/   Lightroom SDK UI, catalog and Develop operations
 server/                       uv-managed Python backend
   src/routes/                 HTTP boundary only
   src/services/               indexing, jobs, training, policies, history
-  src/providers/              Ollama, LM Studio, and AX Engine adapters only
+  src/providers/              Local vision metadata adapters
   src/migrations/versions/    ordered styles.sqlite migrations
   test/                       isolated pytest suite
 docs/wiki/                    published user and developer documentation
@@ -181,7 +181,7 @@ Keep English, Catalan, German, Spanish, and French synchronized.
   stable held-out improvement. A local corrector uses at most 100 neighbors
   within cosine distance `0.15` and abstains on sparse/high-variance evidence.
 - Clamp every prediction to Lightroom-safe and learned target bounds. Missing
-  targets use linear defaults (crop `1.0`, color blend `50.0`, linear curves);
+  targets use linear defaults (crop left/top `0`, right/bottom `1`, color blend `50.0`, linear curves);
   categorical white balance requires probability `>=0.7`.
 - Profile/HDR Suggest and Auto have separate gates. Auto requires
   burst-preserving cross-fitted precision/uncertainty, camera compatibility,

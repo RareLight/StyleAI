@@ -283,6 +283,28 @@ class PolicyMixture:
             self.policy_medoids_.append(medoid_matrix)
             self.policy_distance_scale_.append(distance_scale)
 
+    def fit_tone_gate(self, source, feature_names, weight):
+        """Fit a separate robust tonal distance using training observations only."""
+        from .policy_features import SOURCE_METRIC_KEYS
+
+        self.tone_weight_ = weight
+        names = [name for name in SOURCE_METRIC_KEYS if name in feature_names]
+        self.tone_indices_ = [feature_names.index(name) for name in names]
+        self.tone_masks_ = [feature_names.index("available:" + name) for name in names]
+        labels = self.training_responsibilities_.argmax(axis=1)
+        values = source[:, self.tone_indices_]
+        valid = source[:, self.tone_masks_] > 0
+        self.tone_centers_ = np.zeros((self.n_policies, len(names)))
+        self.tone_scales_ = np.zeros_like(self.tone_centers_)
+        for k in range(self.n_policies):
+            for j in range(len(names)):
+                data = values[(labels == k) & valid[:, j], j]
+                if len(data) >= 3:
+                    self.tone_centers_[k, j] = np.median(data)
+                    self.tone_scales_[k, j] = np.quantile(
+                        abs(data - self.tone_centers_[k, j]), 0.9
+                    )
+
     def source_responsibilities(self, source_features: np.ndarray) -> np.ndarray:
         distances = self.source_gate_distances(source_features)
         scores = (
@@ -306,6 +328,22 @@ class PolicyMixture:
             result[:, policy_index] = (
                 distances / self.policy_distance_scale_[policy_index]
             )
+        if getattr(self, "tone_weight_", 0):
+            values = np.asarray(source_features)[:, self.tone_indices_]
+            valid = np.asarray(source_features)[:, self.tone_masks_] > 0
+            for k in range(self.n_policies):
+                scales = self.tone_scales_[k]
+                usable = valid & (scales > 1e-8)
+                counts = usable.sum(axis=1)
+                tone = (
+                    usable
+                    * np.abs(values - self.tone_centers_[k])
+                    / np.maximum(scales, 1e-8)
+                ).sum(axis=1) / np.maximum(counts, 1)
+                mask = counts > 0
+                result[mask, k] = (1 - self.tone_weight_) * result[
+                    mask, k
+                ] + self.tone_weight_ * tone[mask]
         return result
 
     def assignments(self, source_features: np.ndarray) -> list[PolicyAssignment]:

@@ -7,6 +7,9 @@ architecture.
 
 ## Implementation and release-gate checklists
 
+- [Editing policy training and inference validation plan](EDITING_POLICY_VALIDATION_PLAN.md)
+  records the ML audit baselines, proposed implementation, whole-shoot benchmark,
+  and blind Lightroom review protocol.
 - [`INDEXING_RECOVERY_AUDIT_IMPLEMENTATION_CHECKLIST.md`](INDEXING_RECOVERY_AUDIT_IMPLEMENTATION_CHECKLIST.md)
   tracks the stable-ID, cancellation, bounded training-preflight, progress,
   validation, and repository-cleanup fixes identified by the August 2026
@@ -14,6 +17,10 @@ architecture.
 - [`APPLY_STYLE_BURST_COHERENCE_IMPLEMENTATION_CHECKLIST.md`](APPLY_STYLE_BURST_COHERENCE_IMPLEMENTATION_CHECKLIST.md)
   tracks the implemented conservative batching/coherence foundation and the
   remaining held-out and human release gates for exact target reuse.
+
+## Future development gates
+
+- [Built-in local tagging on Apple silicon](LLM_METADATA_BENCHMARK_IMPLEMENTATION_CHECKLIST.md#built-in-local-tagging-on-apple-silicon) is deferred. The gate covers a bundled `llama-server`, an optional model download, and the Lightroom evidence needed for a release decision.
 
 ## Source of truth
 

@@ -10,11 +10,12 @@ from typing import Any
 import numpy as np
 
 
-TARGET_SCHEMA_VERSION = "policy-target-v4"
+TARGET_SCHEMA_VERSION = "policy-target-v5"
 
 CROP_APPLICABILITY_KEY = "crop_is_applied"
 ROTATION_APPLICABILITY_KEY = "rotation_is_applied"
 GEOMETRY_APPLICABILITY_THRESHOLD = 0.70
+CROP_NEUTRAL = {"left": 0.0, "top": 0.0, "right": 1.0, "bottom": 1.0}
 _CROP_NEUTRAL_TOLERANCE = 1e-4
 _ROTATION_NEUTRAL_TOLERANCE = 1e-3
 
@@ -74,12 +75,7 @@ def flatten_absolute_target(
                 and not isinstance(crop[property_name], bool)
                 and abs(float(crop[property_name]) - neutral) > _CROP_NEUTRAL_TOLERANCE
             )
-            for property_name, neutral in (
-                ("left", 0.0),
-                ("right", 1.0),
-                ("top", 0.0),
-                ("bottom", 1.0),
-            )
+            for property_name, neutral in CROP_NEUTRAL.items()
         )
         angle = crop.get("angle")
         rotation_is_applied = (
@@ -101,8 +97,8 @@ def flatten_absolute_target(
 def default_flat_target_value(key: str) -> float:
     if key in (CROP_APPLICABILITY_KEY, ROTATION_APPLICABILITY_KEY):
         return 0.0
-    if key.startswith("crop_") and key != "crop_angle":
-        return 1.0
+    if key.startswith("crop_"):
+        return CROP_NEUTRAL.get(key.removeprefix("crop_"), 0.0)
     if key == "cg_blending":
         return 50.0
     if key.endswith("_hue_cos"):
@@ -114,6 +110,21 @@ def default_flat_target_value(key: str) -> float:
             return 0.0
         return float(np.linspace(0, 255, 16)[point_index])
     return 0.0
+
+
+def valid_crop_rectangle(crop: dict) -> bool:
+    edges = {key: crop.get(key, neutral) for key, neutral in CROP_NEUTRAL.items()}
+    return (
+        all(
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and 0 <= v <= 1
+            for v in edges.values()
+        )
+        and edges["left"] < edges["right"]
+        and edges["top"] < edges["bottom"]
+    )
 
 
 def unflatten_absolute_target(flat: dict[str, float]) -> dict[str, Any]:
@@ -238,9 +249,7 @@ def _neutral_for_path(path: tuple[str, ...]) -> Any:
     if not path:
         return None
     if path[0] == "crop":
-        if path[-1] in ("right", "bottom"):
-            return 1.0
-        return 0.0
+        return CROP_NEUTRAL.get(path[-1], 0.0)
     if path[:2] == ("color_grading", "blending"):
         return 50.0
     if path[0] in ("hsl", "color_grading"):

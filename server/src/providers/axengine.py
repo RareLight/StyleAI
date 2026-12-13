@@ -2,99 +2,27 @@
 
 from __future__ import annotations
 
-import json
-import time
 from typing import Any, override
 
-import requests
-
-from config import AX_ENGINE_BASE_URL, DEFAULT_MAX_TOKENS, logger
+from config import AX_ENGINE_BASE_URL, logger
 from services.axengine_runtime import get_axengine_runtime
 from .base import (
-    LLMProviderBase,
     MetadataGenerationRequest,
     MetadataGenerationResponse,
 )
+from .local_chat import LocalChatProvider
 
 
-class AXEngineProvider(LLMProviderBase):
+class AXEngineProvider(LocalChatProvider):
     """OpenAI-shaped adapter for a local AX Engine server."""
-
-    _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
     @override
     def __init__(self):
-        super().__init__()
-        self.base_url = AX_ENGINE_BASE_URL.rstrip("/")
-        self.timeout = (5.0, 720.0)
-        self.session = requests.Session()
-        # Never inherit proxy settings for photo-bearing loopback requests.
-        self.session.trust_env = False
+        super().__init__("AX Engine", AX_ENGINE_BASE_URL.rstrip("/"))
         self.runtime = get_axengine_runtime()
 
     def configure_model_root(self, model_root: str | None) -> None:
         self.runtime.configure_model_root(model_root)
-
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        timeout: tuple[float, float] | float | None = None,
-    ) -> dict[str, Any]:
-        response = self.session.request(
-            method,
-            f"{self.base_url}{path}",
-            json=payload,
-            timeout=timeout or self.timeout,
-            allow_redirects=False,
-            stream=True,
-            headers={"Accept": "application/json"},
-        )
-        if 300 <= response.status_code < 400:
-            response.close()
-            raise RuntimeError("AX Engine attempted an unsupported redirect")
-
-        chunks: list[bytes] = []
-        size = 0
-        try:
-            for chunk in response.iter_content(chunk_size=64 * 1024):
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if size > self._MAX_RESPONSE_BYTES:
-                    raise RuntimeError("AX Engine response exceeded the safety limit")
-                chunks.append(chunk)
-        finally:
-            response.close()
-
-        body = b"".join(chunks)
-        if response.status_code >= 400:
-            detail = ""
-            try:
-                error_payload = json.loads(body.decode("utf-8"))
-                error = (
-                    error_payload.get("error")
-                    if isinstance(error_payload, dict)
-                    else None
-                )
-                if isinstance(error, dict):
-                    detail = str(error.get("message") or error.get("type") or "")
-                elif error:
-                    detail = str(error)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                pass
-            suffix = f": {detail[:500]}" if detail else ""
-            raise RuntimeError(f"AX Engine HTTP {response.status_code}{suffix}")
-
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("AX Engine returned invalid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise RuntimeError("AX Engine returned an invalid response envelope")
-        return parsed
 
     @override
     def is_available(self) -> bool:
@@ -202,105 +130,26 @@ class AXEngineProvider(LLMProviderBase):
         self, request: MetadataGenerationRequest
     ) -> MetadataGenerationResponse:
         with self.runtime.inference_guard():
-            return self._generate_metadata_guarded(request)
+            return super().generate_metadata(request)
 
-    def _generate_metadata_guarded(
-        self, request: MetadataGenerationRequest
-    ) -> MetadataGenerationResponse:
-        started = time.perf_counter()
-        try:
-            resolved_model = self.runtime.ensure_model(request.model)
-            model_payload = self._request_json("GET", "/v1/models", timeout=(2.0, 5.0))
-            model_cards = model_payload.get("data")
-            model_cards = model_cards if isinstance(model_cards, list) else []
-            selected_card = next(
-                (
-                    card
-                    for card in model_cards
-                    if isinstance(card, dict)
-                    and str(card.get("id") or "") == resolved_model
-                ),
-                None,
+    def _resolve_model(self, model: str) -> str:
+        resolved_model = self.runtime.ensure_model(model)
+        model_payload = self._request_json("GET", "/v1/models", timeout=(2.0, 5.0))
+        model_cards = model_payload.get("data")
+        model_cards = model_cards if isinstance(model_cards, list) else []
+        selected_card = next(
+            (
+                card
+                for card in model_cards
+                if isinstance(card, dict)
+                and str(card.get("id") or "") == resolved_model
+            ),
+            None,
+        )
+        if not isinstance(selected_card, dict) or not self._is_vision_card(
+            selected_card
+        ):
+            raise RuntimeError(
+                "Selected AX Engine model does not advertise native image input"
             )
-            if not isinstance(selected_card, dict) or not self._is_vision_card(
-                selected_card
-            ):
-                raise RuntimeError(
-                    "Selected AX Engine model does not advertise native image input"
-                )
-            image_b64 = self._image_to_base64(request.image_data)
-            payload = {
-                "model": resolved_model,
-                "messages": [
-                    {"role": "system", "content": self._prepare_system_prompt(request)},
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": self._prepare_user_prompt(request),
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/jpeg;base64,{image_b64}"
-                                },
-                            },
-                        ],
-                    },
-                ],
-                "temperature": request.temperature,
-                "top_p": 0.9,
-                "max_tokens": request.max_tokens or DEFAULT_MAX_TOKENS,
-                "stream": False,
-                # AX validates JSON objects post hoc; JSON Schema is not supported.
-                "response_format": {"type": "json_object"},
-            }
-            result = self._request_json("POST", "/v1/chat/completions", payload=payload)
-            choices = result.get("choices")
-            if not isinstance(choices, list) or not choices:
-                raise RuntimeError("AX Engine returned no chat completion choice")
-            choice = choices[0]
-            message = choice.get("message") if isinstance(choice, dict) else None
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, str) or not content.strip():
-                raise RuntimeError("AX Engine returned empty chat content")
-            parsed = json.loads(content)
-            if not isinstance(parsed, dict):
-                raise ValueError("metadata output was not a JSON object")
-
-            usage = result.get("usage")
-            usage = usage if isinstance(usage, dict) else {}
-            timing = {"provider_total_ms": (time.perf_counter() - started) * 1000.0}
-            ax_metadata = result.get("ax_engine")
-            inference = (
-                {"ax_engine": dict(ax_metadata)}
-                if isinstance(ax_metadata, dict)
-                else None
-            )
-            return MetadataGenerationResponse(
-                uuid=request.uuid,
-                success=True,
-                keywords=self._normalize_keywords_structure(parsed.get("keywords", [])),
-                caption=parsed.get("caption") if request.generate_caption else None,
-                title=parsed.get("title") if request.generate_title else None,
-                alt_text=parsed.get("alt_text") if request.generate_alt_text else None,
-                input_tokens=int(usage.get("prompt_tokens") or 0),
-                output_tokens=int(usage.get("completion_tokens") or 0),
-                timing=timing,
-                inference=inference,
-            )
-        except (json.JSONDecodeError, ValueError) as exc:
-            logger.error("AX Engine returned invalid metadata JSON: %s", exc)
-            return MetadataGenerationResponse(
-                uuid=request.uuid,
-                success=False,
-                error=f"AX Engine JSON output error: {exc}",
-            )
-        except Exception as exc:
-            logger.error("AX Engine metadata generation failed: %s", exc, exc_info=True)
-            return MetadataGenerationResponse(
-                uuid=request.uuid,
-                success=False,
-                error=str(exc),
-            )
+        return resolved_model

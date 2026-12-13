@@ -26,6 +26,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.keepChecksRunning = true
 	propertyTable.periodicalUpdateCheck = prefs.periodicalUpdateCheck == true
 	propertyTable.processingLoadMode = processingLoadMode(prefs.indexingPerformanceProfile)
+	propertyTable.metadataProviderItems = Defaults.metadataProviderItems
 	propertyTable.activeMetadataProvider = prefs.activeMetadataProvider or Defaults.defaultMetadataProvider
 	propertyTable.axEngineModelRoot = prefs.axEngineModelRoot or "/Volumes/Thunderbolt/Models"
 	propertyTable.metadataProviderStatus = LOC("$$$/StyleAI/common/Checking=Checking...")
@@ -153,19 +154,31 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.serviceRepairStatus = ""
 
 	local function providerDisplayName(provider)
-		if provider == "disabled" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled")
-		end
-		if provider == "ollama" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderOllama=Ollama")
-		end
-		if provider == "lmstudio" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderLmStudio=LM Studio")
-		end
-		if provider == "axengine" then
-			return LOC("$$$/StyleAI/PluginInfo/ProviderAxEngine=AX Engine")
+		for _, item in ipairs(propertyTable.metadataProviderItems) do
+			if item.value == provider then
+				return item.title
+			end
 		end
 		return tostring(provider or "")
+	end
+
+	local function updateProviderItems(result)
+		if type(result) ~= "table" or type(result.provider_items) ~= "table" then
+			return
+		end
+		local items = {}
+		for _, item in ipairs(result.provider_items) do
+			if type(item.value) == "string" and type(item.title) == "string" then
+				local title = item.title
+				if item.value == "disabled" then
+					title = LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled")
+				end
+				table.insert(items, { title = title, value = item.value })
+			end
+		end
+		if #items > 0 then
+			propertyTable.metadataProviderItems = items
+		end
 	end
 
 	local function syncMetadataProvider(provider)
@@ -174,6 +187,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 		LrTasks.startAsyncTask(function()
 			local ok, result = SearchIndexAPI.setActiveMetadataProvider(provider)
 			if ok then
+				updateProviderItems(result)
 				propertyTable.metadataProviderStatus = provider == "disabled"
 						and LOC("$$$/StyleAI/PluginInfo/ProviderOff=Local metadata generation is disabled.")
 					or LOC(
@@ -181,6 +195,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 						providerDisplayName(provider)
 					)
 			else
+				updateProviderItems(SearchIndexAPI.getActiveMetadataProvider())
 				propertyTable.metadataProviderStatus = LOC(
 					"$$$/StyleAI/PluginInfo/ProviderApplyFailed=Could not activate ^1: ^2",
 					providerDisplayName(provider),
@@ -355,7 +370,7 @@ function PluginInfoDialogSections.sectionsForTopOfDialog(f, propertyTable)
 					labelWidth = share("healthLabelWidth"),
 					f:popup_menu({
 						value = bind("activeMetadataProvider"),
-						items = Defaults.metadataProviderItems,
+						items = bind("metadataProviderItems"),
 						width = 220,
 					}),
 				}),

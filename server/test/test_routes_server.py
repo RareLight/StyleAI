@@ -110,7 +110,12 @@ def test_metadata_provider_endpoint_sets_active_provider(client, mocker):
 
     assert response.status_code == 200
     analysis.set_active_provider.assert_called_once_with("axengine", ax_model_root=None)
-    assert response.get_json()["results"]["active_provider"] == "axengine"
+    catalog = response.get_json()["results"]
+    assert catalog["active_provider"] == "axengine"
+    assert {i["value"] for i in catalog["provider_items"]} == set(
+        catalog["supported_providers"]
+    )
+    assert {"value": "unsloth", "title": "Unsloth Desktop"} in catalog["provider_items"]
 
 
 def test_metadata_provider_endpoint_rejects_invalid_provider(client, mocker):

@@ -213,7 +213,7 @@ local function showAnalyzeAndIndexDialog(ctx)
 			properties.llmStatusText =
 				LOC("$$$/StyleAI/Prepare/ProviderFailed=^1: Failed (^2)", string.upper(provider), tostring(errMsg))
 			properties.llmStatusColor = LrColor(0.8, 0, 0)
-		elseif status == "not_configured" then
+		elseif status == "not_configured" or status == "unavailable" then
 			properties.llmStatusText =
 				LOC("$$$/StyleAI/Prepare/ProviderNotConfigured=^1: Not configured", string.upper(provider))
 			properties.llmStatusColor = LrColor(0.8, 0.5, 0)
@@ -695,7 +695,7 @@ local function showAnalyzeAndIndexDialog(ctx)
 			LrDialogs.message(
 				LOC("$$$/StyleAI/Prepare/NoModelTitle=Local Metadata Model Required"),
 				LOC(
-					"$$$/StyleAI/Prepare/NoModelMessage=Choose an available local Ollama or LM Studio model, or turn off metadata generation."
+					"$$$/StyleAI/Prepare/NoModelMessage=Choose an available local vision model, or turn off metadata generation."
 				),
 				"warning"
 			)

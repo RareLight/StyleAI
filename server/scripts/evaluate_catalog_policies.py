@@ -54,7 +54,44 @@ def main() -> int:
         action="store_true",
         help="Include local photo IDs for the 20 worst predicted examples.",
     )
+    parser.add_argument(
+        "--shoot-manifest",
+        type=Path,
+        help="Local JSON manifest for chronological whole-shoot comparisons",
+    )
+    parser.add_argument("--holdout-shoots", type=int, default=1)
+    parser.add_argument(
+        "--suggest-shoots",
+        type=Path,
+        help="Write a draft shoot manifest to a new file and exit",
+    )
+    parser.add_argument(
+        "--frozen-report",
+        type=Path,
+        help="Optional fixed baseline recipes from the same training set and split",
+    )
+    parser.add_argument(
+        "--save-reference",
+        type=Path,
+        help="Save local per-photo reference recipes for a future comparison",
+    )
+    parser.add_argument(
+        "--build-id", help="Exact build or commit that generated the reference"
+    )
+    parser.add_argument(
+        "--baseline-checkout",
+        type=Path,
+        help="Fit and score the editing-policy reference in a separate local StyleAI Git checkout",
+    )
     args = parser.parse_args()
+    if args.frozen_report and args.baseline_checkout:
+        parser.error("Select either --baseline-checkout or --frozen-report")
+    if (
+        args.save_reference or args.frozen_report or args.baseline_checkout
+    ) and not args.shoot_manifest:
+        parser.error("Snapshot options require --shoot-manifest")
+    if bool(args.save_reference) != bool(args.build_id):
+        parser.error("Use --save-reference together with --build-id")
 
     database_path = args.db_path.expanduser().resolve()
     if not database_path.is_dir():
@@ -73,6 +110,42 @@ def main() -> int:
     finally:
         sys.argv = original_argv
     raw_examples = training.list_training_examples_with_embeddings()
+    if args.suggest_shoots:
+        from services.policy_shoot_evaluation import suggest_manifest
+
+        with args.suggest_shoots.open("x", encoding="utf-8") as out:
+            json.dump(suggest_manifest(raw_examples), out, indent=2)
+        return 0
+    if args.shoot_manifest:
+        from services.policy_shoot_evaluation import evaluate_shoots
+
+        manifest = json.loads(args.shoot_manifest.read_text(encoding="utf-8"))
+        report = evaluate_shoots(
+            raw_examples,
+            manifest,
+            holdouts=args.holdout_shoots,
+            seed=args.seed,
+            capture_build=args.build_id,
+            baseline_checkout=args.baseline_checkout,
+            frozen=json.loads(args.frozen_report.read_text())
+            if args.frozen_report
+            else None,
+        )
+        output = (
+            args.output
+            or database_path
+            / "evaluation_reports"
+            / f"shoots-{report['manifest_fingerprint'][:12]}.json"
+        )
+        if args.save_reference:
+            if output.resolve() == args.save_reference.resolve():
+                parser.error(
+                    "Use separate files for aggregate results and per-photo recipes"
+                )
+            _atomic_json(args.save_reference, report.pop("reference_snapshot"))
+        _atomic_json(output, report)
+        print(f"Shoot evaluation report: {output}")
+        return 0
     report = evaluate_catalog_training_examples(
         raw_examples,
         requested_folds=args.folds,

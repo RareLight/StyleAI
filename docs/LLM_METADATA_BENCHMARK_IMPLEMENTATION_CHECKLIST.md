@@ -227,6 +227,29 @@ backlog, not instructions to bypass StyleAI's local-only/provider boundaries.
       will not download models, alter LM Studio, or start long benchmarks without
       explicit user action.
 
+#### Built-in local tagging on Apple silicon
+
+- [ ] **Deferred pilot.** Consider an optional StyleAI-managed `llama.cpp`
+      provider for Prepare Photos. The proposed Mac release would bundle a
+      pinned `llama-server` executable and its native libraries. StyleAI would
+      start its own loopback process on demand alongside the existing choice
+      of user-managed runtimes.
+- [ ] **Model setup.** Evaluate one recommended vision model for the pilot.
+      Gemma 3 4B IT and Qwen2.5-VL 7B Instruct are benchmark candidates.
+      Plug-in Manager would show the download size and let the photographer
+      download the matching GGUF weights and vision projector from Hugging Face.
+      Review the licenses, pin the revision and checksums, and retain verified
+      files across plug-in upgrades.
+- [ ] **Release decision.** On a clean Apple silicon Mac, verify the full path
+      from installation to the first tagged photo without Terminal or separate
+      runtime setup. Check signing and notarization, recovery from an interrupted
+      download, and offline tagging after setup. On the lowest-memory Mac under
+      consideration, record peak memory, per-photo latency, and Lightroom
+      responsiveness. Compare keyword and caption quality on the same frozen
+      photos with an externally managed runtime. Use those results to decide
+      whether to ship the pilot. Windows packaging and additional models are
+      later decisions.
+
 ## Required human validation
 
 - [ ] Compare at least two models with the same provider settings. Confirm one

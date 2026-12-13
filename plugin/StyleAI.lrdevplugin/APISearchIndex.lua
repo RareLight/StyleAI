@@ -4449,9 +4449,7 @@ function SearchIndexAPI.checkServerHealth()
 		if not hasAvailable and next(providers) ~= nil then
 			ErrorHandler.handleError(
 				LOC("$$$/StyleAI/Health/NoProviders=No AI metadata providers are available."),
-				LOC(
-					"$$$/StyleAI/Health/NoProvidersDetail=Please configure Ollama or LM Studio in the plugin preferences."
-				)
+				LOC("$$$/StyleAI/Health/NoProvidersDetail=Choose a local metadata provider in Plug-in Manager.")
 			)
 		elseif #failedProviders > 0 then
 			log:warn("Some AI providers failed to initialize: " .. table.concat(failedProviders, ", "))
@@ -4564,14 +4562,10 @@ function SearchIndexAPI.getDetailedHealth()
 	if health.backend then
 		local bHealth = SearchIndexAPI.getBackendHealth()
 		if bHealth and bHealth.llm_providers then
-			if bHealth.llm_providers.lmstudio == "available" then
-				health.lmstudio = true
-			end
-			if bHealth.llm_providers.ollama == "available" then
-				health.ollama = true
-			end
-			if bHealth.llm_providers.axengine == "available" then
-				health.axengine = true
+			for provider, status in pairs(bHealth.llm_providers) do
+				if status == "available" then
+					health[provider] = true
+				end
 			end
 		end
 		if bHealth and bHealth.active_metadata_provider then

@@ -4,7 +4,7 @@ StyleAI processes catalog photos and metadata on the Lightroom computer.
 
 - The backend listens only on `127.0.0.1:19819`.
 - SigLIP2 indexing and learned editing run locally.
-- Metadata generation connects only to local Ollama or LM Studio instances.
+- Metadata generation connects only to a vision runtime on the same computer.
 - No cloud AI providers, API keys, analytics, or usage telemetry are supported.
 - Each catalog owns an adjacent `styleai.db`; catalogs must use separate
   folders, and backup database-marker mismatches fail closed.
@@ -21,7 +21,7 @@ and Develop settings change only through visible plug-in actions.
 
 StyleAI can access the internet for update checks, documentation, software
 downloads, and initial model downloads, but those requests do not include
-catalog images or photo metadata. Ollama and LM Studio are separate applications
+catalog images or photo metadata. Local model hosts are separate applications
 whose own settings remain the user's responsibility.
 
 Diagnostic image capture is off by default and requires an explicit capture

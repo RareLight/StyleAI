@@ -1,8 +1,24 @@
 # Choosing a Local Metadata Model
 
 The model selector in **Prepare Photos → Metadata Settings** lists models from
-Ollama and LM Studio running on the same computer. These models generate text
+the selected local runtime running on the same computer. These models generate text
 metadata only; they do not train or apply learned edits.
+
+Choose the runtime under **Plug-in Manager → StyleAI → Local metadata API**.
+For the runtimes listed below, start the server on the Lightroom computer before
+opening the model selector. Use a locally installed instruction-following vision model.
+
+| Runtime | Local setup | Models offered |
+| --- | --- | --- |
+| llama.cpp | Run `llama-server -m MODEL.gguf --mmproj PROJECTOR.gguf --host 127.0.0.1 --port 8080` with matching local model and projector files. | Models reporting image input, including older single-model servers reporting vision in `/props`. |
+| MLX-VLM (Apple Silicon) | Run `mlx_vlm.server --model /path/to/local/vision-model --host 127.0.0.1 --port 8081`. Use a version whose `/v1/models` includes the `loaded` field. | Loaded models. When the catalog omits modalities, select a model you have verified accepts images. |
+| Unsloth Desktop (Unsloth Studio) | Start Studio on `127.0.0.1:8888`. In **Settings → API Keys → Keyless API access**, enable **Chat and inference** on the loopback listener. Load a local vision model in Studio. | Loaded local models reporting image input and text output, or the active GGUF model when Studio confirms vision support through `/props`. |
+
+If the Unsloth model list is empty, check the API access setting, confirm that Studio is listening on port 8888, and load a vision GGUF with its matching projector. Studio versions that omit model modalities must expose the active model ID and vision capability through `/props`. StyleAI excludes text models, unloaded models, aliases and external connections.
+
+For a Lightroom check, select two visually different photos in a test catalog,
+open **Prepare Photos → Metadata Settings**, select the model and request keywords
+and a caption. Verify that each result describes its own photo. Repeat for each runtime.
 
 LM Studio entries include provider-reported parameter size, quantization,
 runtime format, and publisher when its native local model API exposes them. The

@@ -148,3 +148,29 @@ def test_policy_mixture_rejects_unsupported_component_count():
             n_policies=20,
             minimum_effective_samples=20,
         ).fit(source, target)
+
+
+def test_tonal_gate_uses_training_metrics_only_when_available():
+    from services.policy_discovery import PolicyMixture
+
+    x = np.tile([1.0, 0.0, 0.0, 1.0], (12, 1))
+    x[:, 2] = np.r_[np.arange(6), np.arange(6) + 100]
+    gate = PolicyMixture(n_policies=2)
+    gate.gate_feature_indices_ = [0, 1]
+    gate.policy_medoids_ = [x[:1, :2], x[:1, :2]]
+    gate.policy_distance_scale_ = [1.0, 1.0]
+    gate.training_responsibilities_ = np.eye(2)[np.arange(12) // 6]
+    names = (
+        "image_embedding_0",
+        "image_embedding_1",
+        "exp_contrast",
+        "available:exp_contrast",
+    )
+    baseline = gate.source_gate_distances(x)
+    gate.fit_tone_gate(x, names, 0)
+    np.testing.assert_allclose(gate.source_gate_distances(x), baseline)
+    gate.fit_tone_gate(x, names, 0.5)
+    assert gate.source_gate_distances(x)[0, 0] < gate.source_gate_distances(x)[0, 1]
+    missing = x.copy()
+    missing[:, 3] = 0
+    np.testing.assert_allclose(gate.source_gate_distances(missing), baseline)
