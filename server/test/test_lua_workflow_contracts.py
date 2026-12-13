@@ -119,14 +119,16 @@ def test_metadata_benchmark_freezes_selection_and_never_uses_indexing_path():
     assert "applyMetadata" not in source
     assert "local RECOMMENDED_MAX_PHOTOS = 32" in source
     assert "selectedPhotos > RECOMMENDED_MAX_PHOTOS" in source
-    assert "Measured requests: ^1 photos × ^2 model configurations = ^3" in source
+    assert "^1 photos × ^2 models = ^3 measured calls" in source
     assert 'props:addObserver("warmup", updateRequestEstimate)' in source
-    assert "A representative set of 24–32 photos is recommended" in source
+    assert "choose 24–32 varied photos" in source
     assert 'METADATA_BENCHMARK = "/metadata_benchmark/run_batch"' in api_source
-    assert (
-        'METADATA_BENCHMARK_PREFLIGHT = "/metadata_benchmark/preflight"' in api_source
-    )
-    assert "function SearchIndexAPI.preflightMetadataBenchmark(model)" in api_source
+    assert "preflightMetadataBenchmark" not in api_source
+    assert "include_thumbnail = item.include_thumbnail" in api_source
+    assert "LrShell.revealInShell(report.htmlPath)" in source
+    assert 'identifier = "benchmark_run"' in source
+    assert 'identifier = "benchmark_output"' in source
+    assert 'identifier = "benchmark_prompt"' in source
     assert "source_photo_id = item.source_photo_id" in api_source
     assert 'WorkCoordinator.acquire("request")' in api_source
     for filename in (
@@ -140,19 +142,19 @@ def test_metadata_benchmark_freezes_selection_and_never_uses_indexing_path():
     assert "proxy_consistency" in report_source
     assert "proxy_mismatches" in report_source
     assert "os.rename" not in report_source
-    assert "Report.IMPLEMENTATION_VERSION = 8" in report_source
-    assert "draft_model_requested" in report_source
+    assert "Report.IMPLEMENTATION_VERSION = 9" in report_source
+    for removed in (
+        "draft_model",
+        "benchmark_variant",
+        "speculation_mode",
+        "compareDraftBaseline",
+    ):
+        assert removed not in source
+        assert removed not in api_source
     assert "draft_acceptance_rate" in report_source
-    assert "effective_speculation_mode" in report_source
-    assert "verification_status" in report_source
+    assert "draft_model_requested" not in report_source
     assert "lmstudio_sdk_version" in report_source
     assert "failure_category" in report_source
-    assert 'speculative.speculation_mode = "automatic_mtp"' in source
-    assert 'local MTP_SELECTION = "__styleai_integrated_mtp__"' not in source
-    assert 'modelDetails.speculation_kind == "mtp_integrated"' in source
-    assert 'speculative.speculation_mode = "full_draft"' in source
-    assert 'draftDetails.speculation_kind ~= "mtp_sidecar"' in source
-    assert "SearchIndexAPI.preflightMetadataBenchmark(model)" in source
     assert "roundTimingValues" in report_source
     assert "photos_per_minute = photosPerMinute and roundTo" in report_source
     assert '"images_per_second"' in report_source
@@ -160,7 +162,6 @@ def test_metadata_benchmark_freezes_selection_and_never_uses_indexing_path():
     assert '"photos_per_hour"' in report_source
     assert '"projected_1000_photos_hours"' in report_source
     assert '"keyword_limit_compliance_rate"' in report_source
-    assert '"speculation_active_for_vision_request"' in report_source
     assert "elapsed_ms = roundMilliseconds" in source
     assert 'sdkFunction(LrFileUtils, "LrFileUtils", "copy")' in report_source
     assert 'sdkFunction(LrFileUtils, "LrFileUtils", "delete")' in report_source
@@ -175,14 +176,14 @@ def test_model_selectors_use_enriched_labels_and_stable_keys():
     benchmark_source = _source("MetadataBenchmark.lua")
 
     assert "function SearchIndexAPI.getModelChoices(response)" in api_source
-    assert "function SearchIndexAPI.getDraftModelChoices(response)" in api_source
-    assert "response[responseKey]" in api_source
+    assert "getDraftModelChoices" not in api_source
+    assert "response.models" in api_source
     assert 'title = tostring(provider) .. ": " .. label' in api_source
     assert 'key = tostring(provider) .. "::" .. model' in api_source
     assert "SearchIndexAPI.getModelChoices()" in prepare_source
     assert "width = 540" in prepare_source
     assert (
-        "ModelParameterSort.descending(SearchIndexAPI.getModelChoices(response))"
+        "ModelParameterSort.descending(SearchIndexAPI.getModelChoices())"
         in benchmark_source
     )
 

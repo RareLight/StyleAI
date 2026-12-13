@@ -119,6 +119,11 @@ every proposed reuse decision can be compared.
   camera identity, and source-exposure metrics where available. Treat these as
   compatibility evidence, not style identities.
 - [x] Split oversized temporal groups into bounded deterministic windows.
+- [x] Carry at most one frozen boundary representative per pinned operation,
+  with a 16-entry process-local cache and a 16-photo group cap. Ordered
+  compatible members can continue the group across requests; stale or missing
+  evidence falls back without revising earlier inferences. Group size is
+  recorded as known at decision time.
 - [x] Select a deterministic visual medoid or bounded approximate medoid as the
   representative; do not use rating, pick status, or current edit complexity
   to decide the inference anchor.
@@ -169,8 +174,11 @@ material increase in catastrophic target error or cross-policy leakage.
   source metrics before grouping.
 - [x] Batch embedding generation under existing accelerator, CPU-prepare,
   image-byte, queue, and pressure-governor limits.
-- [x] Run the representative through ordinary production inference first; do
-  not add a second model path that can diverge from independent inference.
+- [x] Predict every photo independently; batch continuous calibrator calls only
+  for the same effective profile/HDR partition and admitted policy. Keep the
+  selection, abstention, calibration categories, local correction, bounds, and
+  rendering intent photo-specific. Fall back to scalar inference if batched
+  calibration fails.
 - [x] For `policy_coherent`, validate the representative policy for the member
   and run the production calibrator/local-corrector path on that member's own
   source features.
@@ -186,6 +194,9 @@ material increase in catastrophic target error or cross-policy leakage.
   per-photo handoff.
 - [x] Support idempotent retries without creating duplicate inferences or
   application events.
+- [x] A lost response replays the saved result for a committing operation item;
+  cross-request continuation never copies exact targets, even when the
+  separate opt-in gate is enabled.
 
 Exit gate: batch and independent requests return equivalent per-photo contracts,
 and disabling reuse reproduces the existing production path.

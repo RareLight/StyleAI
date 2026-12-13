@@ -1,4 +1,5 @@
 import json
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -99,7 +100,7 @@ def test_generation_round_trip_and_absolute_inference(policy_database, monkeypat
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
 
@@ -153,7 +154,7 @@ def test_failed_publication_preserves_examples_and_prune_failure_preserves_files
     rows = _examples()
     mocker.patch.object(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         return_value=rows,
     )
     original = policy_runtime.rebuild_active_generation()["generation_id"]
@@ -194,7 +195,7 @@ def test_failed_publication_preserves_examples_and_prune_failure_preserves_files
 def test_incompatible_target_schema_requires_rebuild(policy_database, monkeypatch):
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: _examples(),
     )
     result = policy_runtime.rebuild_active_generation(seed=9)
@@ -217,7 +218,7 @@ def test_incompatible_target_schema_requires_rebuild(policy_database, monkeypatc
 def test_incompatible_algorithm_version_requires_rebuild(policy_database, monkeypatch):
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: _examples(),
     )
     result = policy_runtime.rebuild_active_generation(seed=9)
@@ -325,7 +326,7 @@ def test_inference_does_not_cross_camera_profile_partitions(
     ]
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     policy_runtime.rebuild_active_generation(seed=9)
@@ -351,13 +352,223 @@ def test_inference_does_not_cross_camera_profile_partitions(
     )
 
 
+def test_partition_batch_matches_scalar_and_isolates_calibrator_failure(
+    policy_database, monkeypatch, mocker
+):
+    from copy import deepcopy
+
+    from services.policy_discovery import PolicyAssignment
+
+    color = _examples(camera_profile="Adobe Color", photo_prefix="color")
+    hdr = _examples(camera_profile="Camera Standard", photo_prefix="hdr")
+    for row in hdr:
+        row["metadata"]["is_hdr"] = True
+    monkeypatch.setattr(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        lambda **_kwargs: [*color, *hdr],
+    )
+    generation_id = policy_runtime.rebuild_active_generation(seed=9)["generation_id"]
+    fitted = policy_runtime._load_active_artifacts()
+    color_artifact = fitted["sdr|adobe color"]
+    hdr_artifact = fitted["hdr|camera standard"]
+    current_state = rendering_state_from_settings(
+        {"CameraProfile": "Adobe Color", "HDREditMode": 0},
+        camera_make="Example",
+        camera_model="Camera",
+    )
+    hdr_state = rendering_state_from_settings(
+        {"CameraProfile": "Camera Standard", "HDREditMode": 1},
+        camera_make="Example",
+        camera_model="Camera",
+    )
+    color_artifact.partition_key = policy_runtime.rendering_partition_key(current_state)
+    hdr_artifact.partition_key = policy_runtime.rendering_partition_key(hdr_state)
+    artifacts = {
+        color_artifact.partition_key: color_artifact,
+        hdr_artifact.partition_key: hdr_artifact,
+    }
+    color_artifact.policy_ids = ("policy-a", "policy-b")
+    color_artifact.policy_names = ("A", "B")
+    color_artifact.calibrators.append(deepcopy(color_artifact.calibrators[0]))
+    color_artifact.local_correctors.append(None)
+    color_artifact.slider_bounds.append(dict(color_artifact.slider_bounds[0]))
+    color_artifact.example_photo_ids.append(list(color_artifact.example_photo_ids[0]))
+    embeddings = np.stack([np.asarray(row["embedding"]) for row in color])
+    color_artifact.local_correctors[0] = LocalResidualCorrector(
+        embeddings=embeddings,
+        residuals=np.full((len(embeddings), len(color_artifact.target_keys)), 0.01),
+        groups=np.asarray([f"group-{index}" for index in range(len(embeddings))]),
+        photo_ids=np.asarray([row["photo_id"] for row in color]),
+        sample_weight=np.ones(len(embeddings)),
+        target_scales=np.ones(len(color_artifact.target_keys)),
+        minimum_neighbors=1,
+    )
+
+    def assignments(source):
+        assert source.shape[0] == 1
+        policy_index = 0 if source[0, 0] > 0.8 else 1
+        probabilities = (0.9, 0.1) if policy_index == 0 else (0.1, 0.9)
+        return [PolicyAssignment(policy_index, probabilities, 0.1, 0.9, False)]
+
+    monkeypatch.setattr(color_artifact.mixture, "assignments", assignments)
+
+    def select(*, current_state, profile_mode, hdr_mode, **_kwargs):
+        effective = (
+            hdr_state
+            if profile_mode == "auto" and hdr_mode == "auto"
+            else current_state
+        )
+        return {
+            "schema_version": "rendering-state-v1",
+            "current": current_state,
+            "proposed": effective,
+            "effective": effective,
+            "profile_mode": profile_mode,
+            "hdr_mode": hdr_mode,
+            "abstention_reason": None,
+        }
+
+    artifact_loader = mocker.patch.object(
+        policy_runtime,
+        "_load_generation_artifacts",
+        return_value=artifacts,
+    )
+    selector_loader = mocker.patch.object(
+        policy_runtime,
+        "_load_generation_rendering_selector",
+        return_value=SimpleNamespace(select=select),
+    )
+    name_loader = mocker.patch.object(
+        policy_runtime, "_custom_policy_names", return_value={}
+    )
+
+    def query(index, *, mode="suggest", override=None):
+        return {
+            "embedding": color[index]["embedding"],
+            "metadata": color[index]["metadata"],
+            "current_settings": {"Exposure2012": -1.0 + index * 0.1},
+            "strength": 0.3 + index * 0.04,
+            "profile_mode": mode,
+            "hdr_mode": mode,
+            "source_provenance": "raw_preview",
+            "policy_override": override,
+        }
+
+    queries = [
+        query(0),
+        query(1),
+        query(8),
+        query(2, mode="auto"),
+        query(3, mode="auto"),
+        query(4, override="missing-policy"),
+        {**query(5), "metadata": {**color[5]["metadata"], "camera_profile": "Unknown"}},
+    ]
+    scalar = [
+        policy_runtime.predict_absolute_edit(**item, generation_id=generation_id)
+        for item in queries
+    ]
+    assert [prediction.policy_id if prediction else None for prediction in scalar] == [
+        "policy-a",
+        "policy-a",
+        "policy-b",
+        hdr_artifact.policy_ids[0],
+        hdr_artifact.policy_ids[0],
+        None,
+        None,
+    ]
+    color_predict = mocker.spy(color_artifact.calibrators[0], "predict")
+    hdr_predict = mocker.spy(hdr_artifact.calibrators[0], "predict")
+    artifact_loader.reset_mock()
+    selector_loader.reset_mock()
+    name_loader.reset_mock()
+    batch = policy_runtime.predict_absolute_edits(queries, generation_id=generation_id)
+    artifact_loader.assert_called_once_with(generation_id)
+    selector_loader.assert_called_once_with(generation_id)
+    name_loader.assert_called_once_with()
+    assert len(batch) == len(scalar)
+    for expected, actual in zip(scalar, batch, strict=True):
+        if expected is None:
+            assert actual is None
+            continue
+        assert not isinstance(actual, Exception)
+        assert actual.policy_id == expected.policy_id
+        assert actual.hard_partition_key == expected.hard_partition_key
+        assert actual.rendering_intent == expected.rendering_intent
+        for field in ("target", "applied"):
+            expected_flat = flatten_absolute_target(
+                getattr(expected, field), include_applicability=True
+            )
+            actual_flat = flatten_absolute_target(
+                getattr(actual, field), include_applicability=True
+            )
+            assert actual_flat == pytest.approx(expected_flat, abs=1e-8, rel=0)
+    assert [len(call.args[0]) for call in color_predict.call_args_list] == [2]
+    assert [len(call.args[0]) for call in hdr_predict.call_args_list] == [2]
+
+    malformed = policy_runtime.predict_absolute_edits(
+        [queries[0], {**queries[1], "embedding": ["bad"]}], generation_id=generation_id
+    )
+    assert malformed[0].policy_id == scalar[0].policy_id
+    assert isinstance(malformed[1], Exception)
+
+    mocker.stop(color_predict)
+    calibrator = color_artifact.calibrators[0]
+    original_predict = calibrator.predict
+    bad_source = policy_runtime._prepare_absolute_edit(
+        embedding=queries[0]["embedding"],
+        metadata=queries[0]["metadata"],
+        profile_mode="suggest",
+        hdr_mode="suggest",
+        source_provenance="raw_preview",
+        artifacts=artifacts,
+        selector=SimpleNamespace(select=select),
+    ).source
+
+    def reject_batch_and_one_row(source, *, categories):
+        if len(source) > 1 or np.allclose(source[0], bad_source, rtol=0, atol=1e-12):
+            raise ValueError("injected calibrator rejection")
+        return original_predict(source, categories=categories)
+
+    failing = mocker.patch.object(
+        calibrator, "predict", side_effect=reject_batch_and_one_row
+    )
+    isolated = policy_runtime.predict_absolute_edits(
+        queries[:2], generation_id=generation_id
+    )
+    assert isinstance(isolated[0], ValueError)
+    assert isolated[1].policy_id == scalar[1].policy_id
+    assert [len(call.args[0]) for call in failing.call_args_list] == [2, 1, 1]
+    mocker.stop(failing)
+
+    for shape in (
+        (1, len(color_artifact.target_keys)),
+        (2, len(color_artifact.target_keys) + 1),
+    ):
+
+        def misaligned_batch(source, *, categories):
+            if len(source) > 1:
+                return np.zeros(shape)
+            return original_predict(source, categories=categories)
+
+        misaligned = mocker.patch.object(
+            calibrator, "predict", side_effect=misaligned_batch
+        )
+        recovered = policy_runtime.predict_absolute_edits(
+            queries[:2], generation_id=generation_id
+        )
+        assert [item.policy_id for item in recovered] == ["policy-a", "policy-a"]
+        assert [len(call.args[0]) for call in misaligned.call_args_list] == [2, 1, 1]
+        mocker.stop(misaligned)
+
+
 def test_successive_rebuilds_bound_generation_and_example_history(
     policy_database, monkeypatch
 ):
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
 
@@ -485,7 +696,7 @@ def test_validated_local_correction_is_applied_before_target_clamping(
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     policy_runtime.rebuild_active_generation(seed=9)
@@ -526,7 +737,7 @@ def test_upgrade_recommendations_batch_candidate_assignment(
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     policy_runtime.rebuild_active_generation(seed=9)
@@ -591,7 +802,7 @@ def test_upgrade_recommendations_skip_complete_policies_before_query(
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     policy_runtime.rebuild_active_generation(seed=9)
@@ -695,7 +906,7 @@ def test_failed_candidate_preserves_active_generation(policy_database, monkeypat
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     first = policy_runtime.rebuild_active_generation(seed=4)
@@ -720,7 +931,7 @@ def test_canceled_candidate_preserves_active_generation(policy_database, monkeyp
     examples = _examples()
     monkeypatch.setattr(
         policy_runtime.training_service,
-        "list_training_examples_with_embeddings",
+        "iter_training_examples_with_embeddings",
         lambda **_kwargs: examples,
     )
     first = policy_runtime.rebuild_active_generation(seed=4)
@@ -736,3 +947,224 @@ def test_canceled_candidate_preserves_active_generation(policy_database, monkeyp
         policy_runtime._load_active_artifacts().popitem()[1].generation_id
         == first["generation_id"]
     )
+
+
+def test_cancel_during_estimator_fit_preserves_active_generation(
+    policy_database, mocker
+):
+    examples = _examples()
+    mocker.patch.object(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        return_value=examples,
+    )
+    original = policy_runtime.rebuild_active_generation()["generation_id"]
+    event = threading.Event()
+    factory = policy_runtime.default_estimator_factories()["reduced_rank_ridge"]
+    fit_calls = []
+
+    def tracked_factory():
+        estimator = factory()
+        fit = estimator.fit
+
+        def tracked_fit(*args, **kwargs):
+            fit_calls.append(1)
+            result = fit(*args, **kwargs)
+            event.set()
+            return result
+
+        mocker.patch.object(estimator, "fit", side_effect=tracked_fit)
+        return estimator
+
+    mocker.patch.object(
+        policy_runtime,
+        "default_estimator_factories",
+        return_value={"reduced_rank_ridge": tracked_factory},
+    )
+    with pytest.raises(InterruptedError, match="canceled"):
+        policy_runtime.rebuild_active_generation(cancel_requested=event.is_set)
+
+    assert len(fit_calls) == 1
+    model_dir = policy_database / policy_runtime.MODEL_DIRECTORY_NAME
+    assert {path.name for path in model_dir.iterdir()} == {original}
+    policy_runtime.invalidate_runtime_cache()
+    assert (
+        policy_runtime._load_active_artifacts().popitem()[1].generation_id == original
+    )
+
+
+def test_memory_pressure_during_fit_preserves_generation_and_allows_retry(
+    policy_database, mocker
+):
+    from services import operations
+
+    examples = _examples()
+    mocker.patch.object(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        return_value=examples,
+    )
+    original = policy_runtime.rebuild_active_generation()["generation_id"]
+    event = threading.Event()
+    factory = policy_runtime.default_estimator_factories()["reduced_rank_ridge"]
+    fit_calls = []
+
+    def tracked_factory():
+        estimator = factory()
+        fit = estimator.fit
+
+        def tracked_fit(*args, **kwargs):
+            fit_calls.append(1)
+            result = fit(*args, **kwargs)
+            event.set()
+            return result
+
+        mocker.patch.object(estimator, "fit", side_effect=tracked_fit)
+        return estimator
+
+    factories = mocker.patch.object(
+        policy_runtime,
+        "default_estimator_factories",
+        return_value={"reduced_rank_ridge": tracked_factory},
+    )
+
+    def check_memory():
+        if event.is_set():
+            raise operations.ResourceBudgetExceeded("critical memory")
+
+    with pytest.raises(operations.ResourceBudgetExceeded, match="critical memory"):
+        policy_runtime.rebuild_active_generation(check_memory=check_memory)
+
+    assert len(fit_calls) == 1
+    model_dir = policy_database / policy_runtime.MODEL_DIRECTORY_NAME
+    assert {path.name for path in model_dir.iterdir()} == {original}
+    policy_runtime.invalidate_runtime_cache()
+    assert (
+        policy_runtime._load_active_artifacts().popitem()[1].generation_id == original
+    )
+
+    mocker.stop(factories)
+    retry = policy_runtime.rebuild_active_generation()
+    assert retry["generation_id"] != original
+    policy_runtime.invalidate_runtime_cache()
+    assert (
+        policy_runtime._load_active_artifacts().popitem()[1].generation_id
+        == retry["generation_id"]
+    )
+
+
+def test_memory_pressure_inside_policy_count_validation_propagates(mocker):
+    from services import operations
+
+    checks = []
+
+    def check_memory():
+        checks.append(1)
+        if len(checks) == 3:
+            raise operations.ResourceBudgetExceeded("critical memory")
+
+    def residual_labels(*args, **kwargs):
+        kwargs["check_canceled"]()
+
+    mocker.patch.object(
+        policy_runtime, "_cross_fitted_residual_labels", side_effect=residual_labels
+    )
+    source = np.ones((24, 2))
+    targets = np.ones((24, 1))
+    with pytest.raises(operations.ResourceBudgetExceeded, match="critical memory"):
+        policy_runtime._cross_validated_policy_count(
+            source,
+            targets,
+            np.arange(24),
+            np.ones(24),
+            np.arange(2),
+            expert_factory=lambda: None,
+            seed=1,
+            check_canceled=check_memory,
+        )
+    assert len(checks) == 3
+
+
+def test_cancel_during_publication_rolls_back_examples(policy_database, mocker):
+    from services import policy_store
+
+    examples = _examples()
+    mocker.patch.object(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        return_value=examples,
+    )
+    original = policy_runtime.rebuild_active_generation()["generation_id"]
+    connection = policy_store.connect_policy_store(str(policy_database))
+    try:
+
+        def snapshot():
+            return dict(
+                connection.execute(
+                    "SELECT photo_id, target_values_json FROM policy_v2_examples"
+                )
+            )
+
+        old_evidence = snapshot()
+        examples[0]["metadata"]["canonical_settings"] = json.dumps({"exposure": 2.0})
+        event = threading.Event()
+        upsert = policy_store.upsert_policy_examples
+
+        def cancel_after_upsert(*args, **kwargs):
+            result = upsert(*args, **kwargs)
+            event.set()
+            return result
+
+        mocker.patch.object(
+            policy_store, "upsert_policy_examples", side_effect=cancel_after_upsert
+        )
+        replace_memberships = mocker.spy(policy_store, "replace_policy_memberships")
+        with pytest.raises(InterruptedError, match="canceled"):
+            policy_runtime.rebuild_active_generation(cancel_requested=event.is_set)
+
+        replace_memberships.assert_not_called()
+        assert snapshot() == old_evidence
+        assert (
+            policy_store.get_active_generation(connection)["generation_id"] == original
+        )
+    finally:
+        connection.close()
+    model_dir = policy_database / policy_runtime.MODEL_DIRECTORY_NAME
+    assert {path.name for path in model_dir.iterdir()} == {original}
+    policy_runtime.invalidate_runtime_cache()
+    assert (
+        policy_runtime._load_active_artifacts().popitem()[1].generation_id == original
+    )
+
+
+def test_cancel_during_mixture_expert_fit_stops_before_next_expert():
+    from services.policy_discovery import PolicyMixture
+
+    event = threading.Event()
+    fit_calls = []
+
+    class Expert:
+        def fit(self, source, targets, *, sample_weight):
+            fit_calls.append(1)
+            self.target_count = targets.shape[1]
+            event.set()
+            return self
+
+        def predict(self, source):
+            return np.zeros((len(source), self.target_count))
+
+    def check_canceled():
+        if event.is_set():
+            raise InterruptedError("canceled")
+
+    source = np.column_stack((np.ones(12), np.arange(12) + 1.0))
+    targets = np.arange(12, dtype=float).reshape(-1, 1)
+    labels = np.repeat([0, 1], 6)
+    mixture = PolicyMixture(
+        n_policies=2, minimum_effective_samples=2, expert_factory=Expert
+    )
+    with pytest.raises(InterruptedError, match="canceled"):
+        mixture.fit(
+            source, targets, initial_labels=labels, check_canceled=check_canceled
+        )
+    assert len(fit_calls) == 1

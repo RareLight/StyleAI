@@ -11,6 +11,34 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "s
 from services.training import normalize_develop_settings_for_style
 
 
+def test_training_embedding_iterator_streams_pages_and_copies_vectors(mocker):
+    from services import training
+
+    embedding = np.asarray([[0.1, 0.2]], dtype=np.float32)
+    first_consumed = False
+
+    def pages(_include):
+        yield {"ids": ["b"], "metadatas": [{"filename": "b"}], "embeddings": embedding}
+        assert first_consumed
+        yield {"ids": ["a"], "metadatas": [{}], "embeddings": [[0.3, 0.4]]}
+
+    mocker.patch.object(training, "_ensure_initialized")
+    mocker.patch.object(training, "_training_collection", mocker.Mock())
+    mocker.patch.object(training, "_iter_training_pages", side_effect=pages)
+    mocker.patch.object(training, "_enrich_and_sync_metadatas_from_main_index")
+
+    iterator = training.iter_training_examples_with_embeddings()
+    first = next(iterator)
+    assert first["photo_id"] == "b"
+    first["embedding"][0] = 9.0
+    assert embedding[0, 0] == pytest.approx(0.1)
+    first_consumed = True
+    assert [row["photo_id"] for row in iterator] == ["a"]
+    assert [
+        row["photo_id"] for row in training.list_training_examples_with_embeddings()
+    ] == ["a", "b"]
+
+
 @pytest.mark.parametrize("lookup_failure", [True, False])
 def test_training_write_lookup_and_singleton_failure(mocker, lookup_failure):
     from services import training

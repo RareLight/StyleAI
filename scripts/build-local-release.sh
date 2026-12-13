@@ -15,6 +15,8 @@ A label beginning with v must match the checked-in release version. Existing
 archives with the same label are replaced. Requires uv, Git, lua, luac, and
 free loopback port 19819.
 
+Use --version local-signed to select the single valid Apple Development
+identity in your macOS Keychain without setting a signing environment variable.
 Set STYLEAI_MACOS_CODESIGN_IDENTITY to a Keychain signing identity to sign
 the backend, including an Apple Development identity for local builds.
 For notarization, use a Developer ID Application identity and also set
@@ -46,6 +48,14 @@ for tool in lua luac; do
   command -v "$tool" >/dev/null || { echo "$tool is required for release validation." >&2; exit 1; }
 done
 NOTARY_ARGS=()
+SPEC_ARGS=()
+if [[ "$VERSION" == local-signed ]]; then
+  if [[ -n "${STYLEAI_MACOS_CODESIGN_IDENTITY:-}" || -n "${STYLEAI_MACOS_NOTARY_PROFILE:-}" ]]; then
+    echo "local-signed selects Apple Development automatically; unset STYLEAI_MACOS_CODESIGN_IDENTITY and STYLEAI_MACOS_NOTARY_PROFILE, or use another label." >&2
+    exit 2
+  fi
+  SPEC_ARGS=(-- --local-sign)
+fi
 if [[ -n "${STYLEAI_MACOS_NOTARY_PROFILE:-}" ]]; then
   if [[ -z "${STYLEAI_MACOS_CODESIGN_IDENTITY:-}" ]]; then
     echo "Set STYLEAI_MACOS_CODESIGN_IDENTITY to a Developer ID Application identity for notarization." >&2
@@ -75,7 +85,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/styleai-build.XXXXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 export PYINSTALLER_CONFIG_DIR="$WORK_DIR/pyinstaller-cache"
 uv run --project "$ROOT_DIR/server" --locked pyinstaller styleai_server.spec \
-  --noconfirm --distpath "$WORK_DIR/dist" --workpath "$WORK_DIR/work"
+  --noconfirm --distpath "$WORK_DIR/dist" --workpath "$WORK_DIR/work" ${SPEC_ARGS[@]+"${SPEC_ARGS[@]}"}
 uv run --project "$ROOT_DIR/server" --locked python scripts/smoke_release_backend.py \
   "$WORK_DIR/dist/styleai-server/styleai-server"
 uv run --project "$ROOT_DIR/server" --locked python scripts/package_release.py \

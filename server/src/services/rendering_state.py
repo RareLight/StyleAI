@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -472,6 +473,7 @@ def _validated_classifier(
     *,
     minimum_precision: float,
     minimum_precision_lower_bound: float,
+    check_canceled: Callable[[], None] | None = None,
 ) -> CentroidClassifier | None:
     classes, counts = np.unique(labels, return_counts=True)
     if len(classes) < 2 or int(np.min(counts)) < MIN_CLASS_EXAMPLES:
@@ -503,6 +505,8 @@ def _validated_classifier(
             validation_x, validation_labels, validation_groups
         )
     ):
+        if check_canceled is not None:
+            check_canceled()
         fold_classes, centroids = _fit_centroids(
             validation_x[train], validation_labels[train]
         )
@@ -516,6 +520,8 @@ def _validated_classifier(
         fold_accuracies.append(
             float(np.mean(fold_predictions == validation_labels[test]))
         )
+    if check_canceled is not None:
+        check_canceled()
     predicted = np.asarray(class_order, dtype=object)[np.argmax(probabilities, axis=1)]
     confidence = np.max(probabilities, axis=1)
     labels_for_validation = validation_labels
@@ -538,6 +544,8 @@ def _validated_classifier(
     crossfit_admitted = np.zeros(len(validation_x), dtype=bool)
     crossfit_thresholds: list[float] = []
     for fold_index in range(folds):
+        if check_canceled is not None:
+            check_canceled()
         calibration = fold_ids != fold_index
         evaluation = fold_ids == fold_index
         selection = _find_threshold(
@@ -593,6 +601,8 @@ def _validated_classifier(
         )
         if final_auto is not None:
             auto_threshold = final_auto[0]
+    if check_canceled is not None:
+        check_canceled()
     final_classes, final_centroids = _fit_centroids(x, labels)
     truth_indices = np.asarray(
         [class_order.index(str(value)) for value in labels_for_validation]
@@ -633,7 +643,10 @@ def _validated_classifier(
 
 
 def fit_rendering_selector(
-    rows: list[dict[str, Any]], *, generation_id: str
+    rows: list[dict[str, Any]],
+    *,
+    generation_id: str,
+    check_canceled: Callable[[], None] | None = None,
 ) -> RenderingSelectorArtifact:
     safe = [
         row
@@ -653,6 +666,8 @@ def fit_rendering_selector(
         }
     )
     for compatibility in compatibilities:
+        if check_canceled is not None:
+            check_canceled()
         camera_rows = [
             row
             for row in safe
@@ -676,11 +691,14 @@ def fit_rendering_selector(
             groups,
             minimum_precision=HDR_MIN_PRECISION,
             minimum_precision_lower_bound=HDR_MIN_PRECISION_LOWER_BOUND,
+            check_canceled=check_canceled,
         )
         if model is not None:
             hdr_models[compatibility] = model
             validation["hdr"][compatibility] = model.validation
         for is_hdr in (False, True):
+            if check_canceled is not None:
+                check_canceled()
             state_rows = [
                 row for row in camera_rows if row["rendering_state"]["is_hdr"] == is_hdr
             ]
@@ -707,6 +725,7 @@ def fit_rendering_selector(
                 pgroups,
                 minimum_precision=PROFILE_MIN_PRECISION,
                 minimum_precision_lower_bound=PROFILE_MIN_PRECISION_LOWER_BOUND,
+                check_canceled=check_canceled,
             )
             key = f"{compatibility}|{'hdr' if is_hdr else 'sdr'}"
             if pmodel is not None:

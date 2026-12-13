@@ -12,6 +12,7 @@ authoritative readiness contract for the editing-policy UI.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -1070,15 +1071,14 @@ def list_training_examples() -> list[dict[str, Any]]:
     return examples
 
 
-def list_training_examples_with_embeddings(
+def iter_training_examples_with_embeddings(
     *,
     cancel_requested: Any | None = None,
-) -> list[dict[str, Any]]:
-    """Return bounded-page training metadata with source embeddings for v2 fitting."""
+) -> Iterator[dict[str, Any]]:
+    """Yield bounded-page training metadata with source embeddings for v2 fitting."""
     _ensure_initialized()
     if _training_collection is None:
-        return []
-    examples: list[dict[str, Any]] = []
+        return
     for page in _iter_training_pages(["metadatas", "embeddings"]):
         if cancel_requested is not None and cancel_requested():
             raise InterruptedError(
@@ -1100,19 +1100,25 @@ def list_training_examples_with_embeddings(
                 else {}
             )
             embedding = embeddings[index] if index < len(embeddings) else None
-            examples.append(
-                {
-                    "photo_id": photo_id,
-                    "metadata": metadata,
-                    "embedding": (
-                        np.asarray(embedding, dtype=np.float32).copy()
-                        if embedding is not None
-                        else None
-                    ),
-                }
-            )
-    examples.sort(key=lambda item: item["photo_id"])
-    return examples
+            yield {
+                "photo_id": photo_id,
+                "metadata": metadata,
+                "embedding": (
+                    np.asarray(embedding, dtype=np.float32).copy()
+                    if embedding is not None
+                    else None
+                ),
+            }
+
+
+def list_training_examples_with_embeddings(
+    *,
+    cancel_requested: Any | None = None,
+) -> list[dict[str, Any]]:
+    return sorted(
+        iter_training_examples_with_embeddings(cancel_requested=cancel_requested),
+        key=lambda row: row["photo_id"],
+    )
 
 
 def get_existing_training_ids(photo_ids: list[str]) -> set[str]:

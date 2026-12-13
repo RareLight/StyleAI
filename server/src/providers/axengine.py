@@ -304,19 +304,3 @@ class AXEngineProvider(LLMProviderBase):
                 success=False,
                 error=str(exc),
             )
-
-    @override
-    def preflight_speculation(
-        self, model: str, speculation_mode: str, draft_model: str | None = None
-    ) -> dict[str, Any]:
-        if draft_model:
-            return {
-                "capability": "unsupported",
-                "reason": "runtime_managed_speculation",
-                "message": "AX Engine manages MTP and speculative decoding at model load time.",
-            }
-        return {
-            "capability": "supported",
-            "reason": "runtime_managed",
-            "message": "AX Engine controls speculative decoding for the loaded model.",
-        }

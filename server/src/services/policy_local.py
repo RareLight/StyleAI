@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 from typing import Self
@@ -65,6 +66,7 @@ class LocalResidualCorrector:
         minimum_examples: int = 24,
         minimum_validation_coverage: float = 0.50,
         minimum_relative_improvement: float = 0.05,
+        check_canceled: Callable[[], None] | None = None,
     ) -> tuple[Self | None, dict[str, float | int | bool | str]]:
         normalized = _normalized_rows(embeddings)
         residual_array = np.asarray(residuals, dtype=np.float64)
@@ -121,6 +123,8 @@ class LocalResidualCorrector:
             min(256, maximum_working_bytes // bytes_per_query),
         )
         for offset in range(0, count, query_block_size):
+            if check_canceled is not None:
+                check_canceled()
             block = normalized[offset : offset + query_block_size]
             distance_block = np.clip(
                 1.0 - block @ candidate.embeddings.T,

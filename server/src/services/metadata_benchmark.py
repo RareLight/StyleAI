@@ -7,15 +7,17 @@ only leave the process through the HTTP response and the caller's report files.
 
 from __future__ import annotations
 
-from hashlib import sha256
+import base64
 import io
+import math
 import time
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any
-import math
 
-from PIL import Image
+from PIL import Image, ImageOps
 
+from config import logger
 from services.metadata import AnalysisService, get_analysis_service
 
 
@@ -157,6 +159,18 @@ def inspect_proxy(image_data: bytes) -> dict[str, Any]:
     }
 
 
+def _review_thumbnail(image_data: bytes) -> str:
+    """Re-encode only the oriented proxy pixels for the local HTML report."""
+    output = io.BytesIO()
+    with Image.open(io.BytesIO(image_data)) as image:
+        image.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        ImageOps.exif_transpose(image, in_place=True)
+        with image.convert("RGB") as rgb:
+            rgb.info.clear()
+            rgb.save(output, format="JPEG", quality=85)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 def run_benchmark_batch(
     items: list[dict[str, Any]],
     options: dict[str, Any],
@@ -206,11 +220,6 @@ def run_benchmark_batch(
             "status": "succeeded" if response.success else "failed",
             "provider": str(item_options.get("provider") or ""),
             "model": str(item_options.get("model") or ""),
-            "benchmark_variant": str(
-                item_options.get("benchmark_variant") or "baseline"
-            ),
-            "speculation_mode": str(item_options.get("speculation_mode") or "baseline"),
-            "draft_model_requested": item_options.get("draft_model"),
             "proxy": proxy,
             "keywords": response.keywords if response.success else None,
             "title": response.title if response.success else None,
@@ -227,6 +236,13 @@ def run_benchmark_batch(
             result["error"] = str(response.error)
         if response.warning:
             result["warning"] = str(response.warning)
+        # Report rendering is outside the measured interval and cannot turn a
+        # successful inference into a failed batch.
+        if item.get("include_thumbnail"):
+            try:
+                result["thumbnail_jpeg"] = _review_thumbnail(image_data)
+            except (OSError, ValueError, SyntaxError):
+                logger.warning("Could not render benchmark thumbnail", exc_info=True)
         results.append(result)
 
     return results

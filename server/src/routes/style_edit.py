@@ -12,6 +12,7 @@ from functools import wraps
 import hashlib
 import json
 import math
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -36,6 +37,19 @@ from utils.edit_persistence import _persist_edit_recipe, _success_payload
 from utils.request_parsing import _extract_options, _extract_photo_ids
 
 style_edit_bp = Blueprint("style_edit", __name__)
+_EDIT_OPERATION_LOCKS = tuple(Lock() for _ in range(64))
+
+
+def _serialize_edit_operation(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        job_id = str(request.form.get("job_id") or "").strip()
+        if not job_id:
+            return function(*args, **kwargs)
+        with _EDIT_OPERATION_LOCKS[hash(job_id) % len(_EDIT_OPERATION_LOCKS)]:
+            return function(*args, **kwargs)
+
+    return guarded
 
 
 def _maintenance_safe_workflow(function):
@@ -303,6 +317,53 @@ def _prepare_batch_source_embeddings(
     return prepared
 
 
+def _style_prediction_input(
+    *,
+    photo_id: str,
+    image_bytes: bytes,
+    options: dict[str, Any],
+    clip_embedding: Any,
+    source_provenance: str,
+    source_metrics: dict[str, float] | None,
+    focal_length: float | None = None,
+    capture_time_unix: float | None = None,
+    camera_make: str | None = None,
+    camera_model: str | None = None,
+    camera_profile: str | None = None,
+    lens: str | None = None,
+    iso: float | None = None,
+    aperture: float | None = None,
+    shutter_speed: str | float | None = None,
+    is_hdr: bool | None = None,
+    user_keywords: list[str] | None = None,
+    policy_override: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "photo_id": photo_id,
+        "image_bytes": image_bytes,
+        "focal_length": focal_length,
+        "capture_time_unix": capture_time_unix,
+        "clip_embedding": clip_embedding,
+        "camera_make": camera_make,
+        "camera_model": camera_model,
+        "camera_profile": camera_profile,
+        "lens": lens,
+        "iso": iso,
+        "aperture": aperture,
+        "shutter_speed": shutter_speed,
+        "is_hdr": is_hdr,
+        "user_keywords": user_keywords,
+        "min_confidence": CONFIDENCE_LOW,
+        "current_settings": options.get("current_settings"),
+        "style_strength": options.get("style_strength"),
+        "profile_mode": options.get("profile_mode", "suggest"),
+        "hdr_mode": options.get("hdr_mode", "suggest"),
+        "source_provenance": source_provenance,
+        "source_metrics": source_metrics,
+        "policy_override": policy_override,
+    }
+
+
 def _run_single_style_edit_core(
     photo_id: str,
     image_bytes: bytes,
@@ -324,6 +385,7 @@ def _run_single_style_edit_core(
     defer_persistence: bool = False,
     policy_override: str | None = None,
     prepared_source: dict[str, Any] | None = None,
+    prepared_prediction: style_engine.StyleEngineResult | None = None,
 ) -> dict[str, Any]:
     """Run the style engine for a single photo. Returns a result dict."""
     started_at = perf_counter()
@@ -476,34 +538,34 @@ def _run_single_style_edit_core(
         )
 
     stage_started = perf_counter()
-    with operations.admission.acquire(
-        {"cpu_prepare": 1}, priority=9, cancel_event=cancel_signal
-    ):
-        result = style_engine.generate_style_edit(
-            photo_id=photo_id,
-            image_bytes=neutral_image_bytes,
-            focal_length=focal_length,
-            capture_time_unix=capture_time_unix,
-            clip_embedding=clip_embedding,
-            camera_make=camera_make,
-            camera_model=camera_model,
-            camera_profile=camera_profile,
-            lens=lens,
-            iso=iso,
-            aperture=aperture,
-            shutter_speed=shutter_speed,
-            is_hdr=is_hdr,
-            user_keywords=user_keywords,
-            min_confidence=CONFIDENCE_LOW,
-            current_settings=options.get("current_settings"),
-            style_strength=options.get("style_strength"),
-            profile_mode=options.get("profile_mode", "suggest"),
-            hdr_mode=options.get("hdr_mode", "suggest"),
-            source_provenance=source_provenance,
-            source_metrics=source_metrics,
-            policy_override=policy_override,
-            generation_id=options.get("generation_id"),
-        )
+    result = prepared_prediction
+    if result is None:
+        with operations.admission.acquire(
+            {"cpu_prepare": 1}, priority=9, cancel_event=cancel_signal
+        ):
+            result = style_engine.generate_style_edit(
+                **_style_prediction_input(
+                    photo_id=photo_id,
+                    image_bytes=neutral_image_bytes,
+                    options=options,
+                    focal_length=focal_length,
+                    capture_time_unix=capture_time_unix,
+                    clip_embedding=clip_embedding,
+                    camera_make=camera_make,
+                    camera_model=camera_model,
+                    camera_profile=camera_profile,
+                    lens=lens,
+                    iso=iso,
+                    aperture=aperture,
+                    shutter_speed=shutter_speed,
+                    is_hdr=is_hdr,
+                    user_keywords=user_keywords,
+                    source_provenance=source_provenance,
+                    source_metrics=source_metrics,
+                    policy_override=policy_override,
+                ),
+                generation_id=options.get("generation_id"),
+            )
     timings_ms["policy_inference"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
     # Style engine had an explicit error (e.g. predictive ML model failure)
@@ -671,6 +733,7 @@ def _apply_representative_global_target(
     member_result.recipe = recipe
     member_result.absolute_target = merged_target
     member_payload["recipe"] = recipe
+    member_payload["edit"] = recipe
 
 
 def _persist_deferred_style_edit(
@@ -686,7 +749,14 @@ def _persist_deferred_style_edit(
     result = payload.pop("_style_result")
     payload.pop("_source_evidence", None)
     started_at = perf_counter()
-    with operations.admission.acquire({"catalog_write": 1}, priority=9):
+    cancel_signal = (
+        operations.JobCancelSignal(config.DB_PATH, job_id)
+        if config.DB_PATH and job_id
+        else None
+    )
+    with operations.admission.acquire(
+        {"catalog_write": 1}, priority=9, cancel_event=cancel_signal
+    ):
         _persist_edit_recipe(photo_id, filename, result.recipe, options)
         inference_id = _persist_inference(
             photo_id=photo_id,
@@ -732,6 +802,69 @@ def _run_coherent_style_edit_batch(
             exc_info=True,
         )
     source_prepare_ms = round((perf_counter() - source_prepare_started_at) * 1000.0, 1)
+    generation_id = items[0]["options"].get("generation_id") if items else None
+    single_generation = bool(generation_id) and all(
+        item["options"].get("generation_id") == generation_id for item in items
+    )
+    eligible_indices = [
+        index
+        for index, item in enumerate(items)
+        if single_generation
+        and isinstance(prepared_sources[index], dict)
+        and prepared_sources[index].get("embedding") is not None
+    ]
+    precomputed: dict[int, style_engine.StyleEngineResult] = {}
+    prediction_batch_started = perf_counter()
+    if len(eligible_indices) >= 2:
+        try:
+            inputs = []
+            for index in eligible_indices:
+                item = items[index]
+                source = prepared_sources[index]
+                inputs.append(
+                    _style_prediction_input(
+                        photo_id=item["photo_id"],
+                        image_bytes=item["image_bytes"],
+                        options=item["options"],
+                        clip_embedding=source["embedding"],
+                        source_provenance=str(
+                            source.get("source_provenance") or "unknown"
+                        ),
+                        source_metrics=source.get("source_metrics"),
+                        focal_length=item.get("focal_length"),
+                        capture_time_unix=item.get("capture_time"),
+                        camera_make=item.get("camera_make"),
+                        camera_model=item.get("camera_model"),
+                        camera_profile=item.get("camera_profile"),
+                        lens=item.get("lens"),
+                        iso=item.get("iso"),
+                        aperture=item.get("aperture"),
+                        shutter_speed=item.get("shutter_speed"),
+                        is_hdr=item.get("is_hdr"),
+                        user_keywords=item.get("user_keywords"),
+                    )
+                )
+            cancel_signal = operations.JobCancelSignal(config.DB_PATH, job_id)
+            with operations.admission.acquire(
+                {"cpu_prepare": 1}, priority=9, cancel_event=cancel_signal
+            ):
+                predictions = style_engine.generate_style_edit_batch(
+                    inputs, generation_id=generation_id
+                )
+            if len(predictions) != len(inputs) or not all(
+                isinstance(result, style_engine.StyleEngineResult)
+                for result in predictions
+            ):
+                raise ValueError("style prediction batch returned mismatched results")
+            precomputed = dict(zip(eligible_indices, predictions, strict=True))
+        except InterruptedError:
+            raise
+        except Exception:
+            logger.warning(
+                "Batch policy inference failed; using per-photo inference",
+                exc_info=True,
+            )
+    prediction_batch_ms = round((perf_counter() - prediction_batch_started) * 1000.0, 1)
     provisional_evidence = [
         edit_burst_coherence.BurstEvidence(
             photo_id=item["photo_id"],
@@ -784,6 +917,11 @@ def _run_coherent_style_edit_batch(
                 job_id=job_id,
                 defer_persistence=True,
                 prepared_source=prepared_sources[item_index],
+                **(
+                    {"prepared_prediction": precomputed[item_index]}
+                    if item_index in precomputed
+                    else {}
+                ),
             )
         except InterruptedError:
             payload = {
@@ -799,9 +937,72 @@ def _run_coherent_style_edit_batch(
 
     results = [result for result in results_by_index if isinstance(result, dict)]
 
-    evidence = [payload["_source_evidence"] for _item, payload in pending]
-    decisions, diagnostics = edit_burst_coherence.decide_reuse_tiers(evidence, job_id)
+    evidence = [
+        payload["_source_evidence"]
+        for payload in results_by_index
+        if isinstance(payload, dict)
+        and payload.get("status") == "success"
+        and payload.get("_source_evidence")
+    ]
     pressure_level = str(operations.pressure_snapshot().get("level") or "normal")
+    generation_id = items[0]["options"].get("generation_id") if items else None
+    cache_key = (
+        (str(config.DB_PATH), job_id, str(generation_id)) if generation_id else None
+    )
+    prior = edit_burst_coherence.get_boundary(cache_key) if cache_key else None
+    observed_items = items[0].get("_burst_observed_items", items) if items else items
+    times = [
+        float(item["capture_time"])
+        for item in observed_items
+        if item.get("capture_time") is not None
+        and math.isfinite(float(item["capture_time"]))
+    ]
+    chronological = times == sorted(times) and (
+        not prior or not times or times[0] >= prior[0]
+    )
+    coherence_available = (
+        edit_burst_coherence.coherence_enabled() and pressure_level != "critical"
+    )
+    enabled = coherence_available and (
+        not items or not items[0].get("_burst_boundary_blocked", False)
+    )
+    boundary = prior[1] if prior and chronological and enabled else None
+    prefix_count = 0
+    for item, result in zip(items, results_by_index, strict=True):
+        if (
+            not isinstance(result, dict)
+            or result.get("status") != "success"
+            or not result.get("_source_evidence")
+            or item.get("capture_time") is None
+            or not math.isfinite(float(item["capture_time"]))
+        ):
+            break
+        prefix_count += 1
+    if not prefix_count:
+        boundary = None
+    tail_photo_id = (
+        items[-1]["photo_id"]
+        if cache_key
+        and chronological
+        and enabled
+        and results_by_index
+        and isinstance(results_by_index[-1], dict)
+        and results_by_index[-1].get("status") == "success"
+        and items[-1].get("capture_time") is not None
+        else None
+    )
+    if cache_key:
+        decisions, diagnostics = edit_burst_coherence.decide_reuse_tiers(
+            evidence,
+            job_id,
+            boundary=boundary,
+            tail_photo_id=tail_photo_id,
+            continuation_limit=prefix_count,
+        )
+    else:
+        decisions, diagnostics = edit_burst_coherence.decide_reuse_tiers(
+            evidence, job_id
+        )
     if pressure_level in {"constrained", "critical"}:
         adjusted: dict[str, edit_burst_coherence.BurstDecision] = {}
         for photo_id, decision in decisions.items():
@@ -835,14 +1036,52 @@ def _run_coherent_style_edit_batch(
                 "global_target_reuse",
             )
         }
-    payload_by_photo = {payload["photo_id"]: payload for _item, payload in pending}
+    continued_ids = {
+        photo_id
+        for photo_id, decision in decisions.items()
+        if boundary
+        and decision.group_id == boundary.group_id
+        and decision.representative_photo_id == boundary.representative.photo_id
+    }
+    request_index = {item["photo_id"]: index for index, item in enumerate(items)}
+    pending.sort(
+        key=lambda pair: (
+            0
+            if pair[0]["photo_id"] in continued_ids
+            else (
+                1
+                if decisions[pair[0]["photo_id"]].representative_photo_id
+                == pair[0]["photo_id"]
+                else 2
+            ),
+            request_index[pair[0]["photo_id"]]
+            if pair[0]["photo_id"] in continued_ids
+            else 0,
+        )
+    )
+    payload_by_photo = {
+        payload["photo_id"]: dict(payload) for _item, payload in pending
+    }
+    result_by_photo = {payload["photo_id"]: payload for _item, payload in pending}
+    continuation_blocked = False
+    exact_fallback = False
     for item, payload in pending:
         decision = decisions[payload["photo_id"]]
+        if item["photo_id"] in continued_ids and continuation_blocked:
+            decision = edit_burst_coherence.BurstDecision(
+                photo_id=item["photo_id"],
+                fallback_reason="prior_member_persistence_failed",
+            )
+            decisions[item["photo_id"]] = decision
         if decision.tier == "global_target_reuse":
             representative = payload_by_photo.get(
                 str(decision.representative_photo_id or "")
             )
-            if representative is None:
+            if (
+                representative is None
+                or result_by_photo[decision.representative_photo_id].get("status")
+                != "success"
+            ):
                 decision = edit_burst_coherence.BurstDecision(
                     photo_id=decision.photo_id,
                     tier="independent",
@@ -855,6 +1094,8 @@ def _run_coherent_style_edit_batch(
                     source_metric_deltas=decision.source_metric_deltas,
                     policy_agreement=decision.policy_agreement,
                 )
+                decisions[payload["photo_id"]] = decision
+                exact_fallback = True
             else:
                 _apply_representative_global_target(
                     payload, representative, item["options"]
@@ -869,7 +1110,22 @@ def _run_coherent_style_edit_batch(
                 job_id=job_id,
                 burst_provenance=provenance,
             )
+        except InterruptedError:
+            if item["photo_id"] in continued_ids:
+                continuation_blocked = True
+            payload.clear()
+            payload.update(
+                {
+                    "status": "error",
+                    "engine": "none",
+                    "photo_id": item["photo_id"],
+                    "error": "canceled",
+                    "message": "Edit operation canceled while waiting for resources.",
+                }
+            )
         except Exception as exc:
+            if item["photo_id"] in continued_ids:
+                continuation_blocked = True
             payload.pop("_style_result", None)
             payload.pop("_source_evidence", None)
             payload.clear()
@@ -887,6 +1143,68 @@ def _run_coherent_style_edit_batch(
                 exc,
                 exc_info=True,
             )
+    if boundary and continued_ids:
+        successful_continued = sum(
+            result_by_photo[photo_id].get("status") == "success"
+            and decisions[photo_id].group_id == boundary.group_id
+            for photo_id in continued_ids
+        )
+        diagnostics["continued_member_count"] = successful_continued
+        if successful_continued:
+            diagnostics["group_sizes"][0] = boundary.group_size + successful_continued
+        else:
+            diagnostics["group_sizes"].pop(0)
+            diagnostics["accepted_group_count"] -= 1
+    if continuation_blocked or exact_fallback:
+        diagnostics["tier_counts"] = {
+            tier: sum(decision.tier == tier for decision in decisions.values())
+            for tier in ("independent", "policy_coherent", "global_target_reuse")
+        }
+    if cache_key and not coherence_available and prior:
+        edit_burst_coherence.set_boundary(cache_key, prior[0], None)
+    if cache_key and chronological:
+        next_boundary = None
+        evidence_by_id = {item.photo_id: item for item in evidence}
+        result_by_id = {item["photo_id"]: item for item in results}
+        tail_result = result_by_id.get(tail_photo_id)
+        tail_decision = decisions.get(tail_photo_id)
+        if (
+            enabled
+            and tail_result
+            and tail_result.get("status") == "success"
+            and tail_decision
+            and tail_decision.group_id
+            and tail_decision.group_size < edit_burst_coherence.MAX_GROUP_SIZE
+            and (
+                tail_decision.tier != "independent"
+                or tail_decision.representative_photo_id == tail_photo_id
+            )
+        ):
+            representative_id = tail_decision.representative_photo_id
+            representative = evidence_by_id.get(representative_id)
+            representative_result = result_by_id.get(representative_id)
+            if boundary and representative_id == boundary.representative.photo_id:
+                representative = boundary.representative
+                representative_result = {"status": "success"}
+            if (
+                representative is not None
+                and representative_result
+                and representative_result.get("status") == "success"
+                and all(
+                    result_by_id[photo_id].get("status") == "success"
+                    for photo_id, decision in decisions.items()
+                    if boundary and decision.group_id == boundary.group_id
+                )
+                and edit_burst_coherence.eligible_boundary_anchor(representative)
+            ):
+                next_boundary = edit_burst_coherence.BurstBoundary(
+                    representative=representative,
+                    group_id=tail_decision.group_id,
+                    group_size=tail_decision.group_size,
+                )
+        high_water = max(times) if times else (prior[0] if prior else None)
+        if high_water is not None:
+            edit_burst_coherence.set_boundary(cache_key, high_water, next_boundary)
     logger.info(
         "Style edit burst diagnostics job_id=%s candidates=%s groups=%s tiers=%s rejections=%s",
         job_id,
@@ -897,6 +1215,7 @@ def _run_coherent_style_edit_batch(
     )
     diagnostics["timings_ms"] = {
         "source_embedding_batch": source_prepare_ms,
+        "partition_prediction_batch": prediction_batch_ms,
         "total": round((perf_counter() - batch_started_at) * 1000.0, 1),
     }
     diagnostics["peak_request_image_bytes"] = sum(
@@ -906,6 +1225,7 @@ def _run_coherent_style_edit_batch(
     diagnostics["independent_policy_predictions"] = len(pending)
     diagnostics["policy_predictions_executed"] = len(pending)
     diagnostics["avoided_policy_predictions"] = 0
+    diagnostics["partition_batch_items"] = len(precomputed)
     return results, diagnostics
 
 
@@ -1142,6 +1462,7 @@ def get_style_edit_outcome_statuses():
 
 
 @style_edit_bp.route("/style_edit", methods=["POST"])
+@_serialize_edit_operation
 def style_edit():
     """Generate style-matched edit recipes for one or more photos.
 
@@ -1195,8 +1516,10 @@ def style_edit():
         if job["kind"] != "edit":
             return jsonify({"error": "job_id does not identify an edit operation"}), 400
         if job["cancel_requested"]:
+            edit_burst_coherence.clear_job_boundaries(str(config.DB_PATH), job_id)
             return jsonify({"error": "canceled"}), 422
         if job["state"] in operations.TERMINAL_STATES:
+            edit_burst_coherence.clear_job_boundaries(str(config.DB_PATH), job_id)
             return jsonify({"error": "edit operation is already complete"}), 409
 
     if not images or not photo_ids or len(images) != len(photo_ids):
@@ -1209,7 +1532,8 @@ def style_edit():
         return jsonify({"error": "Duplicate photo IDs are not allowed"}), 400
     if job is not None:
         admitted_items = operations.get_job_items(config.DB_PATH, job_id, photo_ids)
-        expected_ids = {item["item_id"] for item in admitted_items}
+        admitted_by_id = {item["item_id"]: item for item in admitted_items}
+        expected_ids = set(admitted_by_id)
         unexpected_ids = sorted(set(photo_ids) - expected_ids)
         if unexpected_ids:
             return (
@@ -1377,23 +1701,79 @@ def style_edit():
         except (TypeError, ValueError) as exc:
             return jsonify({"results": None, "error": str(exc), "warning": None}), 400
 
-        operations.set_item_states(
-            config.DB_PATH,
-            job_id,
-            [
-                {"item_id": item["photo_id"], "state": "running"}
-                for item in structured_items
-            ],
-        )
-        results, diagnostics = _run_coherent_style_edit_batch(
-            structured_items, job_id=job_id
-        )
+        replayed: dict[str, dict[str, Any]] = {}
+        results_by_id: dict[str, dict[str, Any]] = {}
+        pending_items = []
+        for item in structured_items:
+            photo_id = item["photo_id"]
+            state = admitted_by_id[photo_id]
+            edit_response = (state.get("result") or {}).get("edit_response")
+            if isinstance(edit_response, dict) and (
+                state["state"] == "committing"
+                or (
+                    state["state"] == "failed"
+                    and edit_response.get("status") == "error"
+                )
+            ):
+                replayed[photo_id] = edit_response
+            elif state["state"] in operations.TERMINAL_STATES:
+                results_by_id[photo_id] = {
+                    "photo_id": photo_id,
+                    "status": "skipped",
+                    "engine": "none",
+                    "skip_reason": "operation_item_already_terminal",
+                }
+            else:
+                pending_items.append(item)
+
+        results_by_id.update(replayed)
+        diagnostics: dict[str, Any] = {}
+        pending_results = []
+        if pending_items:
+            pending_ids = {item["photo_id"] for item in pending_items}
+            saw_pending = False
+            boundary_blocked = False
+            for item in structured_items:
+                photo_id = item["photo_id"]
+                if photo_id in pending_ids:
+                    saw_pending = True
+                elif (
+                    saw_pending
+                    or photo_id not in replayed
+                    or replayed[photo_id].get("status") != "success"
+                ):
+                    boundary_blocked = True
+            if boundary_blocked:
+                pending_items[0]["_burst_boundary_blocked"] = True
+                pending_items[0]["_burst_observed_items"] = [
+                    {"capture_time": item.get("capture_time")}
+                    for item in structured_items
+                ]
+            operations.set_item_states(
+                config.DB_PATH,
+                job_id,
+                [
+                    {"item_id": item["photo_id"], "state": "running"}
+                    for item in pending_items
+                ],
+            )
+            try:
+                pending_results, diagnostics = _run_coherent_style_edit_batch(
+                    pending_items, job_id=job_id
+                )
+            except InterruptedError:
+                edit_burst_coherence.clear_job_boundaries(str(config.DB_PATH), job_id)
+                return jsonify({"error": "canceled"}), 422
+        if operations.is_cancel_requested(config.DB_PATH, job_id):
+            edit_burst_coherence.clear_job_boundaries(str(config.DB_PATH), job_id)
+            return jsonify({"error": "canceled"}), 422
         item_updates = []
-        for result in results:
+        for result in pending_results:
             photo_id = str(result.get("photo_id") or "")
             canceled = result.get("error") == "canceled"
             succeeded = result.get("status") == "success"
             skipped = result.get("status") == "skipped"
+            results_by_id[photo_id] = result
             item_updates.append(
                 {
                     "item_id": photo_id,
@@ -1413,10 +1793,21 @@ def style_edit():
                         "burst_coherence": result.get("burst_coherence"),
                         "outcome": "skipped" if skipped else result.get("status"),
                         "skip_reason": result.get("skip_reason"),
+                        "edit_response": result if not canceled else None,
                     },
                 }
             )
-        operations.set_item_states(config.DB_PATH, job_id, item_updates)
+        if item_updates:
+            operations.set_item_states(config.DB_PATH, job_id, item_updates)
+        results = [
+            results_by_id[item["photo_id"]]
+            for item in structured_items
+            if item["photo_id"] in results_by_id
+        ]
+        diagnostics["replayed_count"] = len(replayed)
+        if operations.is_cancel_requested(config.DB_PATH, job_id):
+            edit_burst_coherence.clear_job_boundaries(str(config.DB_PATH), job_id)
+            return jsonify({"error": "canceled"}), 422
         return jsonify(
             {
                 "results": {

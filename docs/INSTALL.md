@@ -70,6 +70,16 @@ steps above with the whole staged folder.
 ditto -x -k "/path/to/your/local-build.zip" "/path/to/new/StyleAI"
 ```
 
+Do not use a third-party extractor that stamps its own quarantine flag on
+everything it unpacks — some do this even when the ZIP itself is clean. Verify
+with `xattr -r "path/to/StyleAI" | grep -c quarantine` before installing. If a
+trusted local build is already installed and blocked, clearing the flag once
+fixes it without re-signing:
+
+```sh
+xattr -dr com.apple.quarantine "/path/to/StyleAI"
+```
+
 On Windows, verify the publisher and release source before choosing **More
 info → Run anyway** if SmartScreen offers it. If the service still fails,
 check that the complete `styleai-server` folder is beside the plug-in and
@@ -77,13 +87,20 @@ that port `127.0.0.1:19819` is free.
 
 ## Sign a local macOS build
 
-Use `security find-identity -v -p codesigning` to find the Apple Development
-identity created by Xcode. From the repository, use its identifier to sign
-the frozen backend and its native libraries.
+From the repository, build and sign the frozen backend and its native
+libraries with the single valid Apple Development identity in your macOS
+Keychain:
 
 ```sh
-STYLEAI_MACOS_CODESIGN_IDENTITY="<identity hash>" bash scripts/build-local-release.sh
+bash scripts/build-local-release.sh --version local-signed
 ```
+
+Create an Apple Development identity in Xcode if needed. The build stops if no
+valid identity or more than one is found. The builder resolves the identity at
+build time instead of requiring a hash in your shell environment or in source.
+PyInstaller may show the public signing fingerprint in its build output. For
+manual selection, use another version label and set
+`STYLEAI_MACOS_CODESIGN_IDENTITY` explicitly.
 
 Apple Development signing is for local development. Gatekeeper's standard
 approval for downloaded software requires Developer ID signing and

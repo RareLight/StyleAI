@@ -87,7 +87,7 @@ def _no_result(message: str, *, reason: str) -> StyleEngineResult:
     )
 
 
-def generate_style_edit(
+def _policy_prediction_query(
     photo_id: str,
     image_bytes: bytes,
     *,
@@ -111,78 +111,56 @@ def generate_style_edit(
     source_provenance: str = "unknown",
     source_metrics: dict[str, float] | None = None,
     policy_override: str | None = None,
-    generation_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    del photo_id, min_confidence
+    query_exposure = (
+        dict(source_metrics)
+        if source_metrics is not None
+        else training_service.compute_exposure_metrics(image_bytes)
+    )
+    query_metadata: dict[str, Any] = {
+        **query_exposure,
+        "camera_make": camera_make,
+        "camera_model": camera_model,
+        "camera_profile": camera_profile,
+        "lens": lens,
+        "iso": iso,
+        "aperture": aperture,
+        "shutter_speed": shutter_speed,
+        "is_hdr": bool(is_hdr),
+        "focal_length": focal_length,
+        "capture_time": capture_time_unix,
+        "user_keywords": user_keywords or [],
+        "source_provenance": source_provenance,
+        "develop_settings": current_settings or {},
+    }
+    return query_metadata, {
+        "embedding": clip_embedding,
+        "metadata": query_metadata,
+        "current_settings": current_settings,
+        "strength": style_strength if style_strength is not None else 1.0,
+        "profile_mode": profile_mode,
+        "hdr_mode": hdr_mode,
+        "source_provenance": source_provenance,
+        "policy_override": policy_override,
+    }
+
+
+def _style_engine_result(
+    prediction: policy_runtime.PolicyPrediction | None,
+    query_metadata: dict[str, Any],
+    *,
+    generation_id: str | None,
 ) -> StyleEngineResult:
-    """Predict one absolute edit, abstaining on unsupported or ambiguous input."""
-    del min_confidence
-    if not policy_runtime.has_active_generation():
-        return _no_result(
-            "No trained editing-policy generation is active. "
-            "Run Learn From My Edits or Styles & Training → Rebuild after saving at least "
-            f"{policy_runtime.MIN_PARTITION_EXAMPLES} compatible examples.",
-            reason="model_unavailable",
-        )
-    if clip_embedding is None:
-        return _no_result(
-            "The active editing policy requires a valid source-image embedding.",
-            reason="source_embedding_unavailable",
-        )
-
-    try:
-        query_exposure = (
-            dict(source_metrics)
-            if source_metrics is not None
-            else training_service.compute_exposure_metrics(image_bytes)
-        )
-        query_metadata: dict[str, Any] = {
-            **query_exposure,
-            "camera_make": camera_make,
-            "camera_model": camera_model,
-            "camera_profile": camera_profile,
-            "lens": lens,
-            "iso": iso,
-            "aperture": aperture,
-            "shutter_speed": shutter_speed,
-            "is_hdr": bool(is_hdr),
-            "focal_length": focal_length,
-            "capture_time": capture_time_unix,
-            "user_keywords": user_keywords or [],
-            "source_provenance": source_provenance,
-            "develop_settings": current_settings or {},
-        }
-        prediction = policy_runtime.predict_absolute_edit(
-            embedding=clip_embedding,
-            metadata=query_metadata,
-            current_settings=current_settings,
-            strength=style_strength if style_strength is not None else 1.0,
-            profile_mode=profile_mode,
-            hdr_mode=hdr_mode,
-            source_provenance=source_provenance,
-            policy_override=policy_override,
-            generation_id=generation_id,
-        )
-    except Exception as exc:
-        logger.error(
-            "Editing-policy inference failed for photo_id=%s: %s",
-            photo_id,
-            exc,
-            exc_info=True,
-        )
-        return StyleEngineResult(
-            recipe={},
-            confidence=0.0,
-            matched_count=0,
-            engine="error",
-            error=str(exc),
-        )
-
     if prediction is None:
         if not policy_runtime.has_compatible_policy_partition(
             query_metadata,
             generation_id=generation_id,
         ):
-            rendering_label = "HDR" if bool(is_hdr) else "SDR"
-            profile_label = str(camera_profile or "the current profile").strip()
+            rendering_label = "HDR" if bool(query_metadata.get("is_hdr")) else "SDR"
+            profile_label = str(
+                query_metadata.get("camera_profile") or "the current profile"
+            ).strip()
             return _no_result(
                 f"No learned editing policy is available for {rendering_label} photos "
                 f"using {profile_label}. Save at least "
@@ -216,3 +194,146 @@ def generate_style_edit(
         rendering_intent=rendering_intent,
         absolute_target=getattr(prediction, "target", prediction.applied),
     )
+
+
+def _inference_error(photo_id: str, exc: Exception) -> StyleEngineResult:
+    logger.error(
+        "Editing-policy inference failed for photo_id=%s: %s",
+        photo_id,
+        exc,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return StyleEngineResult(
+        recipe={},
+        confidence=0.0,
+        matched_count=0,
+        engine="error",
+        error=str(exc),
+    )
+
+
+def _model_unavailable() -> StyleEngineResult:
+    return _no_result(
+        "No trained editing-policy generation is active. "
+        "Run Learn From My Edits or Styles & Training → Rebuild after saving at least "
+        f"{policy_runtime.MIN_PARTITION_EXAMPLES} compatible examples.",
+        reason="model_unavailable",
+    )
+
+
+def _embedding_unavailable() -> StyleEngineResult:
+    return _no_result(
+        "The active editing policy requires a valid source-image embedding.",
+        reason="source_embedding_unavailable",
+    )
+
+
+def generate_style_edit(
+    photo_id: str,
+    image_bytes: bytes,
+    *,
+    focal_length: float | None = None,
+    capture_time_unix: float | None = None,
+    clip_embedding: list[float] | None = None,
+    camera_make: str | None = None,
+    camera_model: str | None = None,
+    camera_profile: str | None = None,
+    lens: str | None = None,
+    iso: float | None = None,
+    aperture: float | None = None,
+    shutter_speed: str | float | None = None,
+    is_hdr: bool | None = None,
+    user_keywords: list[str] | None = None,
+    min_confidence: float = CONFIDENCE_LOW,
+    current_settings: dict[str, Any] | None = None,
+    style_strength: float | None = None,
+    profile_mode: str = "suggest",
+    hdr_mode: str = "suggest",
+    source_provenance: str = "unknown",
+    source_metrics: dict[str, float] | None = None,
+    policy_override: str | None = None,
+    generation_id: str | None = None,
+) -> StyleEngineResult:
+    """Predict one absolute edit, abstaining on unsupported or ambiguous input."""
+    if not policy_runtime.has_active_generation():
+        return _model_unavailable()
+    if clip_embedding is None:
+        return _embedding_unavailable()
+    try:
+        query_metadata, query = _policy_prediction_query(
+            photo_id=photo_id,
+            image_bytes=image_bytes,
+            focal_length=focal_length,
+            capture_time_unix=capture_time_unix,
+            clip_embedding=clip_embedding,
+            camera_make=camera_make,
+            camera_model=camera_model,
+            camera_profile=camera_profile,
+            lens=lens,
+            iso=iso,
+            aperture=aperture,
+            shutter_speed=shutter_speed,
+            is_hdr=is_hdr,
+            user_keywords=user_keywords,
+            min_confidence=min_confidence,
+            current_settings=current_settings,
+            style_strength=style_strength,
+            profile_mode=profile_mode,
+            hdr_mode=hdr_mode,
+            source_provenance=source_provenance,
+            source_metrics=source_metrics,
+            policy_override=policy_override,
+        )
+        prediction = policy_runtime.predict_absolute_edit(
+            **query, generation_id=generation_id
+        )
+    except Exception as exc:
+        return _inference_error(photo_id, exc)
+    return _style_engine_result(prediction, query_metadata, generation_id=generation_id)
+
+
+def generate_style_edit_batch(
+    inputs: list[dict[str, Any]], *, generation_id: str
+) -> list[StyleEngineResult]:
+    if not inputs:
+        return []
+    if not policy_runtime.has_active_generation():
+        return [_model_unavailable() for _ in inputs]
+    results: list[StyleEngineResult | None] = [None] * len(inputs)
+    valid_indices: list[int] = []
+    queries: list[dict[str, Any]] = []
+    metadata: list[dict[str, Any]] = []
+    for index, item in enumerate(inputs):
+        if item.get("clip_embedding") is None:
+            results[index] = _embedding_unavailable()
+            continue
+        try:
+            query_metadata, query = _policy_prediction_query(**dict(item))
+            valid_indices.append(index)
+            metadata.append(query_metadata)
+            queries.append(query)
+        except Exception as exc:
+            results[index] = _inference_error(str(item.get("photo_id") or ""), exc)
+    if queries:
+        predictions = policy_runtime.predict_absolute_edits(
+            queries, generation_id=generation_id
+        )
+        if len(predictions) != len(queries):
+            raise ValueError("policy prediction batch returned a mismatched row count")
+        for index, query_metadata, prediction in zip(
+            valid_indices, metadata, predictions, strict=True
+        ):
+            if isinstance(prediction, Exception):
+                results[index] = _inference_error(
+                    str(inputs[index].get("photo_id") or ""), prediction
+                )
+                continue
+            try:
+                results[index] = _style_engine_result(
+                    prediction, query_metadata, generation_id=generation_id
+                )
+            except Exception as exc:
+                results[index] = _inference_error(
+                    str(inputs[index].get("photo_id") or ""), exc
+                )
+    return [result for result in results if result is not None]

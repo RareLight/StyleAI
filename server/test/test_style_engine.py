@@ -5,6 +5,7 @@ from services.style_engine import (
     StyleEngineResult,
     _canonical_to_edit_recipe,
     generate_style_edit,
+    generate_style_edit_batch,
 )
 
 
@@ -123,3 +124,89 @@ def test_generate_style_edit_explains_unsupported_rendering_partition(
     assert result.abstention_reason == "unsupported_rendering_partition"
     assert "HDR photos using Nikon Z7 AgX (Contrast)" in result.warning
     assert "Learn From My Edits" in result.warning
+
+
+def test_generate_style_edit_batch_isolates_rows_and_preserves_inputs(mocker):
+    mocker.patch(
+        "services.style_engine.policy_runtime.has_active_generation", return_value=True
+    )
+    prediction = SimpleNamespace(
+        policy_id="policy-1",
+        policy_name="Learned",
+        confidence=0.9,
+        applied={"exposure": 0.4},
+        target={"exposure": 0.6},
+        example_count=12,
+        generation_id="generation",
+    )
+    runtime = mocker.patch(
+        "services.style_engine.policy_runtime.predict_absolute_edits",
+        return_value=[prediction, ValueError("injected row failure")],
+    )
+    inputs = [
+        {
+            "photo_id": "a",
+            "image_bytes": b"preview-a",
+            "clip_embedding": [1.0, 0.0],
+            "source_metrics": {"exp_luminance_mean": 0.2},
+            "current_settings": {"Exposure2012": 1.0},
+            "style_strength": 0.5,
+            "camera_profile": "Profile A",
+        },
+        {
+            "photo_id": "b",
+            "image_bytes": b"preview-b",
+            "clip_embedding": [0.0, 1.0],
+            "source_metrics": {"exp_luminance_mean": 0.7},
+            "current_settings": {"Exposure2012": -1.0},
+            "style_strength": 1.0,
+            "camera_profile": "Profile B",
+        },
+        {"photo_id": "c", "image_bytes": b"preview-c", "clip_embedding": None},
+        {
+            "photo_id": "d",
+            "image_bytes": b"preview-d",
+            "clip_embedding": [1.0],
+            "source_metrics": 3,
+        },
+    ]
+    results = generate_style_edit_batch(inputs, generation_id="generation")
+    assert [result.engine for result in results] == [
+        "policy_v2",
+        "error",
+        "none",
+        "error",
+    ]
+    assert results[2].abstention_reason == "source_embedding_unavailable"
+    assert results[0].recipe["global"]["exposure"] == 0.4
+    queries = runtime.call_args.args[0]
+    assert runtime.call_args.kwargs == {"generation_id": "generation"}
+    assert [query["metadata"]["camera_profile"] for query in queries] == [
+        "Profile A",
+        "Profile B",
+    ]
+    assert [query["strength"] for query in queries] == [0.5, 1.0]
+    assert queries[0]["metadata"]["exp_luminance_mean"] == 0.2
+    assert queries[1]["current_settings"] == {"Exposure2012": -1.0}
+
+
+def test_generate_style_edit_batch_checks_model_availability_once(mocker):
+    available = mocker.patch(
+        "services.style_engine.policy_runtime.has_active_generation", return_value=False
+    )
+    runtime = mocker.patch(
+        "services.style_engine.policy_runtime.predict_absolute_edits"
+    )
+    results = generate_style_edit_batch(
+        [
+            {"photo_id": "a", "image_bytes": b"a", "clip_embedding": [1.0]},
+            {"photo_id": "b", "image_bytes": b"b", "clip_embedding": [1.0]},
+        ],
+        generation_id="generation",
+    )
+    assert [result.abstention_reason for result in results] == [
+        "model_unavailable",
+        "model_unavailable",
+    ]
+    available.assert_called_once_with()
+    runtime.assert_not_called()

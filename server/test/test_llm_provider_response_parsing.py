@@ -298,7 +298,7 @@ def test_lmstudio_passes_configured_max_tokens(lmstudio_provider):
     )
 
 
-def test_lmstudio_passes_draft_model_and_reports_speculative_stats(lmstudio_provider):
+def test_lmstudio_leaves_decoding_to_provider_and_retains_counters(lmstudio_provider):
     provider, fake_response = lmstudio_provider
     fake_response.parsed = {"keywords": [], "caption": "x"}
     fake_response.stats = SimpleNamespace(
@@ -309,17 +309,15 @@ def test_lmstudio_passes_draft_model_and_reports_speculative_stats(lmstudio_prov
         ignored_draft_tokens_count=1,
     )
 
-    response = provider.generate_metadata(
-        _request(draft_model="publisher/draft@q4", benchmark_variant="speculative")
-    )
+    response = provider.generate_metadata(_request())
 
     assert response.success is True
     from providers import lmstudio as lmstudio_module
 
     fake_model = lmstudio_module.lms.Client.return_value.__enter__.return_value.llm.model.return_value
-    assert fake_model.respond.call_args.kwargs["config"]["draftModel"] == (
-        "publisher/draft@q4"
-    )
+    fake_model.respond.assert_called_once()
+    assert "draftModel" not in fake_model.respond.call_args.kwargs["config"]
+    assert response.warning is None
     assert response.inference == {
         "used_draft_model": "publisher/draft@q4",
         "total_draft_tokens": 20,
@@ -327,162 +325,19 @@ def test_lmstudio_passes_draft_model_and_reports_speculative_stats(lmstudio_prov
         "rejected_draft_tokens": 4,
         "ignored_draft_tokens": 1,
         "draft_acceptance_rate": 0.75,
-        "requested_draft_model": "publisher/draft@q4",
-        "requested_speculation_mode": "full_draft",
-        "effective_speculation_mode": "full_draft",
-        "lmstudio_sdk_version": "1.5.0",
-        "draft_depth": "lmstudio_default_not_exposed",
-        "verification_status": "verified",
+        "lmstudio_sdk_version": lmstudio_module.LMSTUDIO_SDK_VERSION,
         "vision_input_present": True,
-        "speculation_active_for_vision_request": True,
     }
 
 
-def test_lmstudio_integrated_mtp_uses_ordinary_inference(lmstudio_provider):
+def test_lmstudio_mtp_model_needs_no_counters_or_overrides(lmstudio_provider):
     provider, fake_response = lmstudio_provider
     fake_response.parsed = {"keywords": [], "caption": "x"}
-    fake_response.stats = SimpleNamespace(
-        used_draft_model_key=None,
-        total_draft_tokens_count=12,
-        accepted_draft_tokens_count=10,
-        rejected_draft_tokens_count=2,
-        ignored_draft_tokens_count=0,
-    )
-
-    response = provider.generate_metadata(
-        _request(
-            model="unsloth/qwen3.6-27b-mtp@q4_k_m",
-            benchmark_variant="speculative",
-            speculation_mode="automatic_mtp",
-        )
-    )
-
-    assert response.success is True
-    from providers import lmstudio as lmstudio_module
-
-    config = lmstudio_module.lms.Client.return_value.__enter__.return_value.llm.model.return_value.respond.call_args.kwargs[
-        "config"
-    ]
-    assert "draftModel" not in config
-    assert response.inference["requested_speculation_mode"] == "automatic_mtp"
-    assert response.inference["effective_speculation_mode"] == "automatic_mtp"
-    assert response.inference["speculation_configuration"] == "automatic_model_load"
-    assert response.inference["verification_status"] == "observed"
-    assert response.inference["vision_input_present"] is True
-    assert response.inference["speculation_active_for_vision_request"] is True
-
-
-def test_lmstudio_integrated_mtp_does_not_require_reported_draft_tokens(
-    lmstudio_provider,
-):
-    provider, fake_response = lmstudio_provider
-    fake_response.parsed = {"keywords": [], "caption": "x"}
-    fake_response.stats = SimpleNamespace(
-        used_draft_model_key=None,
-        total_draft_tokens_count=0,
-        accepted_draft_tokens_count=0,
-    )
-
-    response = provider.generate_metadata(
-        _request(benchmark_variant="speculative", speculation_mode="automatic_mtp")
-    )
-
-    assert response.success is True
-    assert response.inference["effective_speculation_mode"] == "unknown"
-    assert response.inference["verification_status"] == "runtime_managed_unreported"
-    assert response.inference["vision_input_present"] is True
-    assert response.inference["speculation_active_for_vision_request"] == "unknown"
-
-
-def test_lmstudio_retries_load_time_speculation_and_caches_pair(lmstudio_provider):
-    provider, fake_response = lmstudio_provider
-    fake_response.parsed = {"keywords": [], "caption": "x"}
-    fake_response.stats = SimpleNamespace(
-        used_draft_model_key="publisher/mtp-draft@q8",
-        total_draft_tokens_count=20,
-        accepted_draft_tokens_count=18,
-        rejected_draft_tokens_count=2,
-        ignored_draft_tokens_count=0,
-    )
-    from providers import lmstudio as lmstudio_module
-
-    fake_model = lmstudio_module.lms.Client.return_value.__enter__.return_value.llm.model.return_value
-    fake_model.respond.side_effect = [
-        RuntimeError(
-            "Engine protocol speculativeDecoding capability gap: Engine protocol "
-            "speculative decoding must be configured at load time, not prediction time."
-        ),
-        fake_response,
-        fake_response,
-    ]
-    request = _request(
-        model="publisher/main@q4",
-        draft_model="publisher/mtp-draft@q8",
-        benchmark_variant="speculative",
-    )
-
-    first = provider.generate_metadata(request)
-    second = provider.generate_metadata(request)
-
-    assert first.success is True
-    assert second.success is True
-    assert first.inference["speculation_configuration"] == "saved_load_time"
-    assert first.inference["draft_acceptance_rate"] == 0.9
-    configs = [call.kwargs["config"] for call in fake_model.respond.call_args_list]
-    assert configs[0]["draftModel"] == "publisher/mtp-draft@q8"
-    assert "draftModel" not in configs[1]
-    assert "draftModel" not in configs[2]
-
-
-def test_lmstudio_load_time_retry_fails_without_draft_activity(lmstudio_provider):
-    provider, fake_response = lmstudio_provider
-    fake_response.parsed = {"keywords": [], "caption": "x"}
-    fake_response.stats = SimpleNamespace(
-        used_draft_model_key=None,
-        total_draft_tokens_count=0,
-        accepted_draft_tokens_count=0,
-        rejected_draft_tokens_count=0,
-        ignored_draft_tokens_count=0,
-    )
-    from providers import lmstudio as lmstudio_module
-
-    fake_model = lmstudio_module.lms.Client.return_value.__enter__.return_value.llm.model.return_value
-    fake_model.respond.side_effect = [
-        RuntimeError(
-            "Engine protocol speculativeDecoding capability gap: Engine protocol "
-            "speculative decoding must be configured at load time, not prediction time."
-        ),
-        fake_response,
-    ]
-
-    response = provider.generate_metadata(
-        _request(
-            model="publisher/main@q4",
-            draft_model="publisher/mtp-draft@q8",
-            benchmark_variant="speculative",
-        )
-    )
-
-    assert response.success is False
-    assert "retry reported no draft-token activity" in response.error
-    assert response.inference["speculation_configuration"] == "saved_load_time"
-
-
-def test_lmstudio_baseline_warns_on_mtp_activity_without_draft_key(lmstudio_provider):
-    provider, fake_response = lmstudio_provider
-    fake_response.parsed = {"keywords": [], "caption": "x"}
-    fake_response.stats = SimpleNamespace(
-        used_draft_model_key=None,
-        total_draft_tokens_count=10,
-        accepted_draft_tokens_count=9,
-        rejected_draft_tokens_count=1,
-        ignored_draft_tokens_count=0,
-    )
-
-    response = provider.generate_metadata(_request(benchmark_variant="baseline"))
-
-    assert response.success is True
-    assert "reported speculative decoding" in response.warning
+    fake_response.stats = None
+    response = provider.generate_metadata(_request(model="publisher/model-mtp@q4"))
+    assert response.success and not response.warning
+    assert "effective_speculation_mode" not in response.inference
+    assert "draft_acceptance_rate" not in response.inference
 
 
 def test_lmstudio_classifies_mtp_and_vision_load_failures():

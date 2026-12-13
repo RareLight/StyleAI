@@ -158,22 +158,7 @@ def rename_style():
 
 @server_bp.route("/models", methods=["GET", "POST"])
 def list_models():
-    """
-    Returns all available multimodal models from all providers.
-
-    Dynamically checks availability of Ollama and LM Studio on each request.
-    Always filters for multimodal (vision-capable) models only.
-
-    Returns: {
-        "models": {
-            "ollama": [{"key": "model1", "label": "model1"}],
-            "lmstudio": [{
-                "key": "publisher/model@q4_k_m",
-                "label": "Model - Q4_K_M / GGUF / publisher"
-            }]
-        }
-    }
-    """
+    """Return vision models from the active local metadata provider."""
     data = request.get_json(silent=True) if request.method == "POST" else None
     requested_provider = (data or {}).get("provider")
     ax_model_root = (data or {}).get("ax_model_root")
@@ -184,13 +169,9 @@ def list_models():
         if requested_provider is not None:
             service.set_active_provider(requested_provider, ax_model_root=ax_model_root)
         models = service.get_available_models()
-        draft_models = service.get_available_draft_models()
-        unavailable_speculation = service.get_unavailable_speculation_models()
         return jsonify(
             {
                 "models": models,
-                "draft_models": draft_models,
-                "unavailable_speculation": unavailable_speculation,
                 "active_provider": service.get_active_provider(),
             }
         )

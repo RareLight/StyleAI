@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from typing import Self
@@ -99,6 +100,7 @@ class PolicyMixture:
         sample_weight: np.ndarray | None = None,
         gate_feature_indices: np.ndarray | list[int] | None = None,
         initial_labels: np.ndarray | list[int] | None = None,
+        check_canceled: Callable[[], None] | None = None,
     ) -> Self:
         source, target, weights = _validated_training_arrays(
             source_features,
@@ -129,6 +131,8 @@ class PolicyMixture:
         # equivalent while making the broad-policy baseline inexpensive.
         if self.n_policies == 1:
             expert = self.expert_factory()
+            if check_canceled is not None:
+                check_canceled()
             expert.fit(source, target, sample_weight=weights)
             self.experts_ = [expert]
             self.iterations_ = 1
@@ -138,17 +142,22 @@ class PolicyMixture:
                 source[:, self.gate_feature_indices_],
                 self.training_responsibilities_,
                 weights,
+                check_canceled=check_canceled,
             )
             return self
 
         if initial_labels is None:
             broad_model = self.expert_factory()
+            if check_canceled is not None:
+                check_canceled()
             broad_model.fit(source, target, sample_weight=weights)
             normalized_residuals = (
                 target - broad_model.predict(source)
             ) / self.target_scales_
             source_scale = np.maximum(np.std(source, axis=0), 1e-8)
             standardized_source = (source - np.mean(source, axis=0)) / source_scale
+            if check_canceled is not None:
+                check_canceled()
             labels = KMeans(
                 n_clusters=self.n_policies,
                 random_state=self.seed,
@@ -171,6 +180,8 @@ class PolicyMixture:
             priors = np.zeros(self.n_policies, dtype=np.float64)
             prediction_errors = np.zeros((len(source), self.n_policies))
             for policy_index in range(self.n_policies):
+                if check_canceled is not None:
+                    check_canceled()
                 component_weights = weights * np.maximum(
                     responsibilities[:, policy_index],
                     1e-6,
@@ -223,6 +234,7 @@ class PolicyMixture:
             source[:, self.gate_feature_indices_],
             updated_soft,
             weights,
+            check_canceled=check_canceled,
         )
         return self
 
@@ -231,6 +243,8 @@ class PolicyMixture:
         source: np.ndarray,
         responsibilities: np.ndarray,
         weights: np.ndarray,
+        *,
+        check_canceled: Callable[[], None] | None = None,
     ) -> None:
         norms = np.linalg.norm(source, axis=1, keepdims=True)
         if np.any(norms <= 0):
@@ -246,6 +260,8 @@ class PolicyMixture:
             if cluster_count == 0:
                 raise ValueError("policy component has no source-space members")
             component = normalized[indices]
+            if check_canceled is not None:
+                check_canceled()
             centers = (
                 KMeans(
                     n_clusters=cluster_count,

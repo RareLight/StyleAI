@@ -241,3 +241,58 @@ def test_exact_merge_copies_only_allowlisted_global_scalars():
     assert merged["crop"] == {"angle": -1.0}
     assert merged["hsl"] == {"red": {"saturation": -5.0}}
     assert merged["vignette"] == 0.0
+
+
+def test_boundary_continues_prefix_without_cross_request_exact_reuse(monkeypatch):
+    monkeypatch.setenv("STYLEAI_EDIT_BURST_EXACT_REUSE", "1")
+    anchor = _evidence("anchor")
+    first, _ = coherence.decide_reuse_tiers([anchor], "job", tail_photo_id="anchor")
+    assert first["anchor"].tier == "independent"
+    boundary = coherence.BurstBoundary(anchor, first["anchor"].group_id, 1)
+    evidence = [
+        _evidence("b", capture_time=100.1),
+        _evidence("incompatible", capture_time=100.2, camera_model="R6"),
+        _evidence("later", capture_time=100.3),
+    ]
+    decisions, diagnostics = coherence.decide_reuse_tiers(
+        evidence, "job", boundary=boundary, tail_photo_id="later"
+    )
+    assert decisions["b"].group_id == boundary.group_id
+    assert decisions["b"].group_size == 2
+    assert decisions["b"].tier == "policy_coherent"
+    assert decisions["b"].fallback_reason == "cross_request_exact_reuse_disabled"
+    assert decisions["later"].group_id != boundary.group_id
+    assert diagnostics["continued_member_count"] == 1
+    assert sum(diagnostics["tier_counts"].values()) == 3
+    assert len(diagnostics["group_sizes"]) == diagnostics["accepted_group_count"]
+
+
+def test_boundary_cap_preserves_request_order_for_equal_timestamps():
+    anchor = _evidence("anchor")
+    boundary = coherence.BurstBoundary(anchor, "old-group", 15)
+    evidence = [_evidence("z"), _evidence("a")]
+    decisions, diagnostics = coherence.decide_reuse_tiers(
+        evidence, "job", boundary=boundary, tail_photo_id="a"
+    )
+    assert decisions["z"].group_id == "old-group"
+    assert decisions["z"].group_size == 16
+    assert decisions["a"].group_id != "old-group"
+    assert diagnostics["continued_member_count"] == 1
+
+
+def test_boundary_cache_is_bounded_lru_and_scoped(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(coherence, "_boundaries", OrderedDict())
+    anchor = _evidence("anchor")
+    boundary = coherence.BurstBoundary(anchor, "group", 1)
+    for index in range(16):
+        coherence.set_boundary(("db", str(index), "gen-a"), float(index), boundary)
+    assert coherence.get_boundary(("db", "0", "gen-a")) == (0.0, boundary)
+    coherence.set_boundary(("db", "new", "gen-b"), 20.0, boundary)
+    assert len(coherence._boundaries) == 16
+    assert coherence.get_boundary(("db", "1", "gen-a")) is None
+    assert coherence.get_boundary(("other-db", "0", "gen-a")) is None
+    assert coherence.get_boundary(("db", "0", "gen-b")) is None
+    coherence.clear_job_boundaries("db", "0")
+    assert coherence.get_boundary(("db", "0", "gen-a")) is None

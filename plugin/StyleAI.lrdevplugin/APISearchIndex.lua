@@ -33,7 +33,6 @@ local ENDPOINTS = {
 	INDEX_BASE64_BATCH = "/index_base64_batch",
 	METADATA_GENERATE = "/metadata/generate",
 	METADATA_BENCHMARK = "/metadata_benchmark/run_batch",
-	METADATA_BENCHMARK_PREFLIGHT = "/metadata_benchmark/preflight",
 	METADATA_PROVIDER = "/metadata/provider",
 	STATS = "/db/stats",
 	MODELS = "/models",
@@ -1403,6 +1402,7 @@ function SearchIndexAPI.runMetadataBenchmarkBatch(items, options)
 			operation_item_id = item.operation_item_id,
 			model_index = item.model_index,
 			photo_index = item.photo_index,
+			include_thumbnail = item.include_thumbnail,
 			options = item.options or {},
 		})
 	end
@@ -1424,22 +1424,6 @@ function SearchIndexAPI.runMetadataBenchmarkBatch(items, options)
 	end
 	if not response then
 		return false, err or "Metadata benchmark request failed"
-	end
-	return true, response
-end
-
-function SearchIndexAPI.preflightMetadataBenchmark(model)
-	if type(model) ~= "table" then
-		return false, "Invalid benchmark model configuration"
-	end
-	local response, err = _request("POST", getBaseUrl() .. ENDPOINTS.METADATA_BENCHMARK_PREFLIGHT, {
-		provider = model.provider,
-		model = model.model,
-		speculation_mode = model.speculation_mode or "baseline",
-		draft_model = model.draft_model,
-	}, 30)
-	if not response then
-		return false, err or "Benchmark preflight failed"
 	end
 	return true, response
 end
@@ -4143,9 +4127,7 @@ function SearchIndexAPI.getMissingPhotosFromIndex(taskOptions, lookupProgressSco
 end
 
 ---
--- Retrieves all available multimodal models from all providers.
--- Always filters to vision-capable models only.
--- Dynamically checks Ollama and LM Studio availability on each call.
+-- Retrieves available vision models from the active local metadata provider.
 -- @return table|nil Response with provider arrays of { key, label, ... } descriptors.
 function SearchIndexAPI.getModels()
 	local url = getBaseUrl() .. ENDPOINTS.MODELS
@@ -4175,12 +4157,12 @@ end
 -- Normalizes enriched model discovery descriptors into UI choices.
 -- The title is display-only; model always retains the exact provider API key.
 -- @return table Array of { provider, model, key, title, details } choices.
-local function normalizeModelChoices(response, responseKey)
+local function normalizeModelChoices(response)
 	local choices = {}
 	if type(response) ~= "table" then
 		return choices
 	end
-	local modelsByProvider = response[responseKey]
+	local modelsByProvider = response.models
 	if type(modelsByProvider) ~= "table" then
 		return choices
 	end
@@ -4208,18 +4190,7 @@ local function normalizeModelChoices(response, responseKey)
 end
 
 function SearchIndexAPI.getModelChoices(response)
-	return normalizeModelChoices(response or SearchIndexAPI.getModels(), "models")
-end
-
----
--- Returns downloaded local LLMs that can be explicitly selected as speculative
--- draft candidates. These are intentionally separate from vision-model choices.
-function SearchIndexAPI.getDraftModelChoices(response)
-	return normalizeModelChoices(response or SearchIndexAPI.getModels(), "draft_models")
-end
-
-function SearchIndexAPI.getUnavailableSpeculationChoices(response)
-	return normalizeModelChoices(response or SearchIndexAPI.getModels(), "unavailable_speculation")
+	return normalizeModelChoices(response or SearchIndexAPI.getModels())
 end
 
 function SearchIndexAPI.getDiagnosticCaptureInfo(path)

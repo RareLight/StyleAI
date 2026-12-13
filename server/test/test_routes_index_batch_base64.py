@@ -1,5 +1,6 @@
 import base64
 import queue
+import threading
 import pytest
 
 from core.migrations import run_migrations
@@ -7,6 +8,22 @@ from styleai_server import app
 from services import index as index_service
 from services import image_cache
 from services import operations
+
+
+class AdmissionQueue(queue.Queue):
+    def get(self, block=True, timeout=None):
+        if threading.current_thread().name == "DynamicGPUWorker":
+            if timeout is not None:
+                threading.Event().wait(timeout)
+            raise queue.Empty
+        return super().get(block=block, timeout=timeout)
+
+
+@pytest.fixture(autouse=True)
+def isolated_index_queue_accepting(monkeypatch):
+    accepting = threading.Event()
+    accepting.set()
+    monkeypatch.setattr(index_service, "_index_queue_accepting", accepting)
 
 
 @pytest.fixture
@@ -137,7 +154,7 @@ def test_index_base64_batch_merges_options(client, mocker):
 
 
 def test_index_queue_rejects_before_decoding_when_full(client, monkeypatch):
-    bounded_queue = queue.Queue(maxsize=1)
+    bounded_queue = AdmissionQueue(maxsize=1)
     bounded_queue.put({"uuid": "already-queued"})
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()
@@ -173,7 +190,7 @@ def test_index_queue_rejects_before_decoding_when_full(client, monkeypatch):
 
 
 def test_index_queue_backpressures_when_metadata_cache_is_full(client, monkeypatch):
-    bounded_queue = queue.Queue(maxsize=2)
+    bounded_queue = AdmissionQueue(maxsize=2)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     monkeypatch.setattr(image_cache, "store_image", lambda _uuid, _data: False)
     index_service._index_queue_accepting.set()
@@ -205,7 +222,7 @@ def test_index_queue_backpressures_when_metadata_cache_is_full(client, monkeypat
 
 
 def test_index_queue_reports_interleaved_admission_by_photo_id(client, monkeypatch):
-    bounded_queue = queue.Queue(maxsize=3)
+    bounded_queue = AdmissionQueue(maxsize=3)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()
     admitted = {"a", "c"}
@@ -246,7 +263,7 @@ def test_index_queue_reports_interleaved_admission_by_photo_id(client, monkeypat
 def test_index_queue_terminal_rejection_updates_exact_operation_item(
     client, monkeypatch, index_operation_db
 ):
-    bounded_queue = queue.Queue(maxsize=2)
+    bounded_queue = AdmissionQueue(maxsize=2)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()
     job, _ = operations.create_job(
@@ -278,7 +295,7 @@ def test_index_queue_terminal_rejection_updates_exact_operation_item(
 def test_index_queue_updates_only_predeclared_operation_items(
     client, monkeypatch, index_operation_db
 ):
-    bounded_queue = queue.Queue(maxsize=2)
+    bounded_queue = AdmissionQueue(maxsize=2)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()
     job, _ = operations.create_job(index_operation_db, kind="index", item_ids=["p1"])
@@ -313,7 +330,7 @@ def test_index_queue_updates_only_predeclared_operation_items(
 def test_index_queue_validates_only_submitted_operation_items(
     client, monkeypatch, mocker, index_operation_db
 ):
-    bounded_queue = queue.Queue(maxsize=2)
+    bounded_queue = AdmissionQueue(maxsize=2)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()
     job, _ = operations.create_job(
@@ -683,7 +700,7 @@ def test_metadata_job_rejects_unadmitted_photo_before_processing(
 
 
 def test_stop_index_queue_releases_pending_images(monkeypatch):
-    bounded_queue = queue.Queue(maxsize=2)
+    bounded_queue = AdmissionQueue(maxsize=2)
     item = {"uuid": "queued", "image_bytes": b"image"}
     bounded_queue.put(item)
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
@@ -702,7 +719,7 @@ def test_stop_index_queue_releases_pending_images(monkeypatch):
 
 
 def test_index_queue_status_reports_capacity(client, monkeypatch):
-    bounded_queue = queue.Queue(maxsize=3)
+    bounded_queue = AdmissionQueue(maxsize=3)
     bounded_queue.put({"uuid": "queued"})
     monkeypatch.setattr(index_service, "index_queue", bounded_queue)
     index_service._index_queue_accepting.set()

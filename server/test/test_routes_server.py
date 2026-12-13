@@ -69,10 +69,6 @@ def test_models_returns_enriched_descriptors(client, mocker):
             }
         ]
     }
-    analysis.get_available_draft_models.return_value = {
-        "lmstudio": [{"key": "publisher/draft@q4", "label": "Draft — Q4 · publisher"}]
-    }
-    analysis.get_unavailable_speculation_models.return_value = {"lmstudio": []}
     analysis.get_active_provider.return_value = "lmstudio"
     mocker.patch("routes.server.get_analysis_service", return_value=analysis)
 
@@ -88,12 +84,6 @@ def test_models_returns_enriched_descriptors(client, mocker):
                 }
             ]
         },
-        "draft_models": {
-            "lmstudio": [
-                {"key": "publisher/draft@q4", "label": "Draft — Q4 · publisher"}
-            ]
-        },
-        "unavailable_speculation": {"lmstudio": []},
         "active_provider": "lmstudio",
     }
 
@@ -101,8 +91,6 @@ def test_models_returns_enriched_descriptors(client, mocker):
 def test_models_post_sets_and_filters_to_requested_provider(client, mocker):
     analysis = MagicMock()
     analysis.get_available_models.return_value = {"ollama": []}
-    analysis.get_available_draft_models.return_value = {"ollama": []}
-    analysis.get_unavailable_speculation_models.return_value = {"ollama": []}
     analysis.get_active_provider.return_value = "ollama"
     mocker.patch("routes.server.get_analysis_service", return_value=analysis)
 

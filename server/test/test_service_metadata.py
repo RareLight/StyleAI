@@ -27,8 +27,6 @@ def stub_providers(mocker):
         mock_instance.is_available.return_value = True
         mock_instance.list_available_models.return_value = []
         mock_instance.list_available_model_details.return_value = []
-        mock_instance.list_available_draft_model_details.return_value = []
-        mock_instance.list_unavailable_speculation_details.return_value = []
         mock_instance.generate_metadata.return_value = MetadataGenerationResponse(
             uuid="stub", success=True, keywords={}, caption=None
         )
@@ -69,38 +67,6 @@ def test_available_models_returns_normalized_descriptors(service):
             "quantization": "Q4_K_M",
         }
     ]
-
-
-def test_available_draft_models_are_separate_from_vision_choices(service):
-    service.set_active_provider("lmstudio")
-    service.providers["lmstudio"].list_available_draft_model_details.return_value = [
-        {"key": "publisher/model-draft@q4", "vision": False}
-    ]
-
-    drafts = service.get_available_draft_models()
-
-    assert drafts["lmstudio"] == [
-        {
-            "key": "publisher/model-draft@q4",
-            "label": "publisher/model-draft@q4",
-            "vision": False,
-        }
-    ]
-
-
-def test_unavailable_speculation_artifacts_preserve_reason(service):
-    service.set_active_provider("lmstudio")
-    service.providers["lmstudio"].list_unavailable_speculation_details.return_value = [
-        {
-            "key": "publisher/model/mtp-model.gguf",
-            "speculation_kind": "mtp_sidecar",
-            "speculation_reason": "sidecar_pairing_not_exposed_by_lmstudio_sdk",
-        }
-    ]
-
-    unavailable = service.get_unavailable_speculation_models()
-
-    assert unavailable["lmstudio"][0]["speculation_kind"] == "mtp_sidecar"
 
 
 def test_constructor_marks_failing_provider_as_failed(mocker):

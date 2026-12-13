@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -23,8 +24,9 @@ import config
 from config import logger
 from . import policy_store
 from . import training as training_service
+from .operations import ResourceBudgetExceeded
 from .policy_calibration import HierarchicalPolicyRegressor
-from .policy_discovery import PolicyMixture
+from .policy_discovery import PolicyAssignment, PolicyMixture
 from .policy_features import (
     FEATURE_SCHEMA_VERSION,
     build_source_feature_vector,
@@ -145,6 +147,14 @@ class PartitionArtifactPrediction:
     flat_target: dict[str, float]
 
 
+@dataclass(frozen=True)
+class _PreparedAbsoluteEdit:
+    artifact: PartitionPolicyArtifact
+    source: np.ndarray
+    effective_metadata: dict[str, Any]
+    rendering_intent: dict[str, Any]
+
+
 def _database_path() -> str:
     if not config.DB_PATH:
         raise RuntimeError("StyleAI database path is not configured")
@@ -262,6 +272,8 @@ def _capture_time(metadata: dict[str, Any]) -> float | None:
 
 def _curate_bursts(
     rows: list[dict[str, Any]],
+    *,
+    check_canceled: Callable[[], None] | None = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Keep one deterministic hero per temporal/visual burst."""
     parents = list(range(len(rows)))
@@ -285,8 +297,12 @@ def _curate_bursts(
         )
     )
     for position, (first_time, first_index) in enumerate(timed):
+        if check_canceled is not None and position % 256 == 0:
+            check_canceled()
         next_position = position + 1
         while next_position < len(timed):
+            if check_canceled is not None and (next_position - position) % 256 == 0:
+                check_canceled()
             second_time, second_index = timed[next_position]
             if second_time - first_time > 10.0:
                 break
@@ -300,10 +316,14 @@ def _curate_bursts(
 
     clusters: dict[int, list[int]] = {}
     for index in range(len(rows)):
+        if check_canceled is not None and index % 256 == 0:
+            check_canceled()
         clusters.setdefault(find(index), []).append(index)
     selected: list[dict[str, Any]] = []
     weights: list[float] = []
-    for indices in clusters.values():
+    for cluster_index, indices in enumerate(clusters.values()):
+        if check_canceled is not None and cluster_index % 256 == 0:
+            check_canceled()
         hero_index = max(
             indices,
             key=lambda index: (
@@ -327,11 +347,17 @@ def _curate_bursts(
     )
 
 
-def _prepare_rows(raw_examples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _prepare_rows(
+    raw_examples: Iterable[dict[str, Any]],
+    *,
+    check_canceled: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
     from services import source_embeddings
 
     prepared: list[dict[str, Any]] = []
-    for item in raw_examples:
+    for row_index, item in enumerate(raw_examples):
+        if check_canceled is not None and row_index % 256 == 0:
+            check_canceled()
         metadata = dict(item.get("metadata") or {})
         embedding = item.get("embedding")
         if (
@@ -425,6 +451,8 @@ def _cross_validated_estimator(
     targets: np.ndarray,
     groups: np.ndarray,
     weights: np.ndarray,
+    *,
+    check_canceled: Callable[[], None] | None = None,
 ) -> tuple[str, EstimatorFactory, dict[str, Any]]:
     """Select a production expert on burst-safe held-out examples.
 
@@ -471,10 +499,14 @@ def _cross_validated_estimator(
     scales = np.maximum(np.ptp(targets, axis=0), 1e-6)
     scores: dict[str, dict[str, float | int]] = {}
     for name, factory in candidates.items():
+        if check_canceled is not None:
+            check_canceled()
         predictions = np.zeros_like(targets)
         failed = False
         parameter_count = 0
         for train_indices, test_indices in folds:
+            if check_canceled is not None:
+                check_canceled()
             try:
                 estimator = factory().fit(
                     source[train_indices],
@@ -486,6 +518,8 @@ def _cross_validated_estimator(
                     parameter_count,
                     int(getattr(estimator, "parameter_count_", 0)),
                 )
+            except ResourceBudgetExceeded:
+                raise
             except (ValueError, np.linalg.LinAlgError):
                 failed = True
                 break
@@ -532,6 +566,7 @@ def _cross_fitted_residual_labels(
     n_policies: int,
     expert_factory: EstimatorFactory,
     seed: int,
+    check_canceled: Callable[[], None] | None = None,
 ) -> np.ndarray:
     """Discover target-response candidates without source-dimension dominance."""
     unique_groups = np.unique(groups)
@@ -540,6 +575,8 @@ def _cross_fitted_residual_labels(
     if fold_count >= 2:
         folds = GroupKFold(n_splits=fold_count).split(source, groups=groups)
         for train_indices, test_indices in folds:
+            if check_canceled is not None:
+                check_canceled()
             estimator = expert_factory().fit(
                 source[train_indices],
                 targets[train_indices],
@@ -547,11 +584,15 @@ def _cross_fitted_residual_labels(
             )
             predictions[test_indices] = estimator.predict(source[test_indices])
     else:
+        if check_canceled is not None:
+            check_canceled()
         estimator = expert_factory().fit(source, targets, sample_weight=weights)
         predictions = estimator.predict(source)
     lower, upper = np.quantile(targets, (0.1, 0.9), axis=0)
     scales = np.maximum(upper - lower, np.maximum(np.ptp(targets, axis=0) * 0.05, 1e-6))
     residuals = (targets - predictions) / scales
+    if check_canceled is not None:
+        check_canceled()
     return KMeans(
         n_clusters=n_policies,
         random_state=seed,
@@ -568,6 +609,7 @@ def _cross_fitted_calibrator_residuals(
     evaluation_indices: np.ndarray,
     *,
     base_factory: EstimatorFactory,
+    check_canceled: Callable[[], None] | None = None,
 ) -> np.ndarray:
     """Return honest residuals for examples eligible for one local policy."""
     evaluation_indices = np.asarray(evaluation_indices, dtype=np.int64)
@@ -589,6 +631,8 @@ def _cross_fitted_calibrator_residuals(
         source,
         groups=groups,
     ):
+        if check_canceled is not None:
+            check_canceled()
         fold_evaluation = [
             int(index) for index in test_indices if int(index) in evaluation_positions
         ]
@@ -601,6 +645,7 @@ def _cross_fitted_calibrator_residuals(
             targets[train_indices],
             categories=[categories[int(index)] for index in train_indices],
             sample_weight=weights[train_indices],
+            check_canceled=check_canceled,
         )
         fold_predictions = calibrator.predict(
             source[fold_evaluation],
@@ -657,6 +702,7 @@ def _cross_validated_policy_count(
     *,
     expert_factory: EstimatorFactory,
     seed: int,
+    check_canceled: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     full_example_count = len(source)
     validation_indices = _bounded_group_sample(groups)
@@ -681,10 +727,14 @@ def _cross_validated_policy_count(
     scales = np.maximum(np.ptp(targets, axis=0), 1e-6)
     candidate_scores: dict[int, dict[str, float]] = {}
     for policy_count in range(1, maximum + 1):
+        if check_canceled is not None:
+            check_canceled()
         predictions = np.zeros_like(targets)
         ambiguous = 0
         failed = False
         for fold_index, (train_indices, test_indices) in enumerate(folds):
+            if check_canceled is not None:
+                check_canceled()
             try:
                 initial_labels = _cross_fitted_residual_labels(
                     source[train_indices],
@@ -694,7 +744,10 @@ def _cross_validated_policy_count(
                     n_policies=policy_count,
                     expert_factory=expert_factory,
                     seed=seed + fold_index,
+                    check_canceled=check_canceled,
                 )
+                if check_canceled is not None:
+                    check_canceled()
                 model = _policy_mixture(
                     policy_count,
                     len(train_indices),
@@ -707,12 +760,15 @@ def _cross_validated_policy_count(
                     sample_weight=weights[train_indices],
                     gate_feature_indices=gate_feature_indices,
                     initial_labels=initial_labels,
+                    check_canceled=check_canceled,
                 )
                 predictions[test_indices] = model.predict(source[test_indices])
                 ambiguous += sum(
                     assignment.ambiguous
                     for assignment in model.assignments(source[test_indices])
                 )
+            except ResourceBudgetExceeded:
+                raise
             except (ValueError, np.linalg.LinAlgError):
                 failed = True
                 break
@@ -818,6 +874,7 @@ def _fit_partition(
     *,
     generation_id: str,
     seed: int,
+    check_canceled: Callable[[], None] | None = None,
 ) -> PartitionPolicyArtifact:
     feature_names = rows[0]["feature_names"]
     if any(row["feature_names"] != feature_names for row in rows):
@@ -849,6 +906,7 @@ def _fit_partition(
             targets,
             groups,
             weights,
+            check_canceled=check_canceled,
         )
     )
     policy_count, validation = _cross_validated_policy_count(
@@ -859,6 +917,7 @@ def _fit_partition(
         gate_feature_indices,
         expert_factory=estimator_factory,
         seed=seed,
+        check_canceled=check_canceled,
     )
     validation["estimator_selection"] = estimator_validation
     initial_labels = (
@@ -870,10 +929,13 @@ def _fit_partition(
             n_policies=policy_count,
             expert_factory=estimator_factory,
             seed=seed,
+            check_canceled=check_canceled,
         )
         if policy_count > 1
         else None
     )
+    if check_canceled is not None:
+        check_canceled()
     mixture = _policy_mixture(
         policy_count,
         len(rows),
@@ -886,6 +948,7 @@ def _fit_partition(
         sample_weight=weights,
         gate_feature_indices=gate_feature_indices,
         initial_labels=initial_labels,
+        check_canceled=check_canceled,
     )
     _canonicalize_components(mixture, targets, weights)
     responsibilities = mixture.training_responsibilities_
@@ -902,6 +965,8 @@ def _fit_partition(
     bounds = []
     policy_ids = []
     for policy_index in range(policy_count):
+        if check_canceled is not None:
+            check_canceled()
         component_weights = weights * np.maximum(
             responsibilities[:, policy_index],
             1e-4,
@@ -913,6 +978,7 @@ def _fit_partition(
             targets,
             categories=categories,
             sample_weight=component_weights,
+            check_canceled=check_canceled,
         )
         calibrators.append(calibrator)
         member_indices = np.flatnonzero(hard_labels == policy_index)
@@ -939,6 +1005,7 @@ def _fit_partition(
                     component_weights[local_fit_indices],
                     local_member_positions,
                     base_factory=estimator_factory,
+                    check_canceled=check_canceled,
                 )
                 local_member_targets = targets[local_member_indices]
                 lower, upper = np.quantile(
@@ -953,6 +1020,8 @@ def _fit_partition(
                         1e-6,
                     ),
                 )
+                if check_canceled is not None:
+                    check_canceled()
                 local_corrector, local_diagnostics = (
                     LocalResidualCorrector.fit_validated(
                         embedding_matrix[local_member_indices],
@@ -966,9 +1035,12 @@ def _fit_partition(
                         ),
                         sample_weight=component_weights[local_member_indices],
                         target_scales=target_scales,
+                        check_canceled=check_canceled,
                     )
                 )
                 local_diagnostics["full_policy_example_count"] = len(member_indices)
+            except ResourceBudgetExceeded:
+                raise
             except (ValueError, np.linalg.LinAlgError):
                 logger.warning(
                     "Local residual validation failed for partition %s policy %d",
@@ -998,6 +1070,8 @@ def _fit_partition(
         )
     validation["local_residual_correction"] = local_validation
 
+    if check_canceled is not None:
+        check_canceled()
     coverage = PolicyCoverageDiagnostics(
         visual_component_count=min(6, max(1, len(rows) // 8)),
     ).fit(
@@ -1008,6 +1082,8 @@ def _fit_partition(
         numeric_dimensions=(),
         sample_weight=weights,
     )
+    if check_canceled is not None:
+        check_canceled()
     discovered = discover_open_vocabulary_descriptors(
         _descriptor_observations([row["metadata"] for row in rows]),
         responsibilities,
@@ -1035,6 +1111,8 @@ def _fit_partition(
     example_embeddings = []
     example_photo_ids = []
     for policy_index in range(policy_count):
+        if check_canceled is not None:
+            check_canceled()
         anchors, _ = _select_image_anchors(
             embedding_matrix,
             responsibilities,
@@ -1088,6 +1166,7 @@ def rebuild_active_generation(
     seed: int = 17,
     progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
+    check_memory: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Fit, persist, validate, and atomically activate a complete v2 generation."""
 
@@ -1099,14 +1178,21 @@ def rebuild_active_generation(
         if cancel_requested is not None and cancel_requested():
             raise InterruptedError("editing-policy rebuild canceled")
 
+    def check_work() -> None:
+        check_canceled()
+        if check_memory is not None:
+            check_memory()
+
     report(phase="loading_examples", eligible_partitions=0, completed_partitions=0)
-    check_canceled()
-    raw_examples = training_service.list_training_examples_with_embeddings(
-        cancel_requested=cancel_requested,
+    check_work()
+    prepared = _prepare_rows(
+        training_service.iter_training_examples_with_embeddings(
+            cancel_requested=cancel_requested,
+        ),
+        check_canceled=check_work,
     )
-    prepared = _prepare_rows(raw_examples)
-    del raw_examples
-    check_canceled()
+    prepared.sort(key=lambda row: row["photo_id"])
+    check_work()
     partitions: dict[str, list[dict[str, Any]]] = {}
     for row in prepared:
         partitions.setdefault(row["partition_key"], []).append(row)
@@ -1115,6 +1201,7 @@ def rebuild_active_generation(
         for key, value in partitions.items()
         if len(value) >= MIN_PARTITION_EXAMPLES
     }
+    del prepared, partitions
     if not eligible:
         raise ValueError(
             f"No profile/HDR partition has {MIN_PARTITION_EXAMPLES} valid examples"
@@ -1138,14 +1225,72 @@ def rebuild_active_generation(
             feature_schema_version=FEATURE_SCHEMA_VERSION,
             target_schema_version=TARGET_SCHEMA_VERSION,
         )
-        persisted_examples: list[dict[str, Any]] = []
-        all_memberships: list[dict[str, Any]] = []
+        staged_partitions: list[
+            tuple[list[dict[str, Any]], np.ndarray, PartitionPolicyArtifact]
+        ] = []
+
+        def example_rows():
+            for curated, weights, artifact in staged_partitions:
+                for row_index, row in enumerate(curated):
+                    if row_index % 256 == 0:
+                        check_work()
+                    yield {
+                        "photo_id": row["photo_id"],
+                        "source_provenance": str(
+                            row["metadata"].get("source_provenance") or "raw_preview"
+                        ),
+                        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                        "source_features": row["source"].tolist(),
+                        "feature_mask": [],
+                        "target_schema_version": TARGET_SCHEMA_VERSION,
+                        "target_values": row["canonical_target"],
+                        "burst_group_id": row.get("burst_group_id"),
+                        "sample_weight": float(weights[row_index]),
+                        "metadata": row["metadata"],
+                    }
+
+        def membership_rows():
+            for curated, weights, artifact in staged_partitions:
+                check_work()
+                entropy = -np.sum(
+                    np.where(
+                        artifact.mixture.training_responsibilities_ > 0,
+                        artifact.mixture.training_responsibilities_
+                        * np.log(
+                            np.maximum(
+                                artifact.mixture.training_responsibilities_,
+                                1e-12,
+                            )
+                        ),
+                        0.0,
+                    ),
+                    axis=1,
+                )
+                if len(artifact.policy_ids) > 1:
+                    entropy /= math.log(len(artifact.policy_ids))
+                for row_index, row in enumerate(curated):
+                    if row_index % 256 == 0:
+                        check_work()
+                    for policy_index, policy_id in enumerate(artifact.policy_ids):
+                        yield {
+                            "policy_id": policy_id,
+                            "photo_id": row["photo_id"],
+                            "responsibility": float(
+                                artifact.mixture.training_responsibilities_[
+                                    row_index, policy_index
+                                ]
+                            ),
+                            "assignment_entropy": float(entropy[row_index]),
+                        }
+
         validation_rows: list[dict[str, Any]] = []
         selector_rows: list[dict[str, Any]] = []
         for partition_index, partition_key in enumerate(sorted(eligible)):
-            check_canceled()
+            check_work()
             started = perf_counter()
-            curated, weights = _curate_bursts(eligible[partition_key])
+            curated, weights = _curate_bursts(
+                eligible[partition_key], check_canceled=check_work
+            )
             if len(curated) < MIN_PARTITION_EXAMPLES:
                 logger.info(
                     "Skipping partition %s after burst curation: %d examples",
@@ -1158,8 +1303,9 @@ def rebuild_active_generation(
                 weights,
                 generation_id=generation_id,
                 seed=seed + partition_index * 100,
+                check_canceled=check_work,
             )
-            check_canceled()
+            check_work()
             artifacts.append(artifact)
             selector_rows.extend(curated)
             logger.info(
@@ -1174,6 +1320,7 @@ def rebuild_active_generation(
                 eligible_partitions=len(eligible),
                 completed_partitions=len(artifacts),
             )
+            check_work()
             artifact_name = (
                 f"{MODEL_DIRECTORY_NAME}/{generation_id}/"
                 f"{_partition_slug(partition_key)}.joblib"
@@ -1181,55 +1328,11 @@ def rebuild_active_generation(
             artifact_path = os.path.join(_database_path(), artifact_name)
             temporary_path = f"{artifact_path}.tmp"
             joblib.dump(artifact, temporary_path)
+            check_work()
             os.replace(temporary_path, artifact_path)
-
-            entropy = -np.sum(
-                np.where(
-                    artifact.mixture.training_responsibilities_ > 0,
-                    artifact.mixture.training_responsibilities_
-                    * np.log(
-                        np.maximum(
-                            artifact.mixture.training_responsibilities_,
-                            1e-12,
-                        )
-                    ),
-                    0.0,
-                ),
-                axis=1,
-            )
-            if len(artifact.policy_ids) > 1:
-                entropy /= math.log(len(artifact.policy_ids))
-            for row_index, row in enumerate(curated):
-                persisted_examples.append(
-                    {
-                        "photo_id": row["photo_id"],
-                        "source_provenance": str(
-                            row["metadata"].get("source_provenance") or "raw_preview"
-                        ),
-                        "feature_schema_version": FEATURE_SCHEMA_VERSION,
-                        "source_features": row["source"].tolist(),
-                        "feature_mask": [],
-                        "target_schema_version": TARGET_SCHEMA_VERSION,
-                        "target_values": row["canonical_target"],
-                        "burst_group_id": row.get("burst_group_id"),
-                        "sample_weight": float(weights[row_index]),
-                        "metadata": row["metadata"],
-                    }
-                )
-                for policy_index, policy_id in enumerate(artifact.policy_ids):
-                    all_memberships.append(
-                        {
-                            "policy_id": policy_id,
-                            "photo_id": row["photo_id"],
-                            "responsibility": float(
-                                artifact.mixture.training_responsibilities_[
-                                    row_index, policy_index
-                                ]
-                            ),
-                            "assignment_entropy": float(entropy[row_index]),
-                        }
-                    )
+            staged_partitions.append((curated, weights, artifact))
             for policy_index, policy_id in enumerate(artifact.policy_ids):
+                check_work()
                 effective_count = float(
                     np.sum(
                         weights
@@ -1288,11 +1391,15 @@ def rebuild_active_generation(
             raise ValueError(
                 "No partition retained enough examples after burst curation"
             )
-        selector = fit_rendering_selector(selector_rows, generation_id=generation_id)
-        check_canceled()
+        check_work()
+        selector = fit_rendering_selector(
+            selector_rows, generation_id=generation_id, check_canceled=check_work
+        )
+        check_work()
         selector_path = os.path.join(artifact_directory, "rendering_selector.joblib")
         selector_temporary_path = f"{selector_path}.tmp"
         joblib.dump(selector, selector_temporary_path)
+        check_work()
         os.replace(selector_temporary_path, selector_path)
         validation_rows.extend(
             {
@@ -1303,13 +1410,14 @@ def rebuild_active_generation(
             }
             for key, value in selector.validation.items()
         )
+        check_work()
         policy_store.publish_generation(
             connection,
             generation_id,
-            persisted_examples,
-            all_memberships,
+            example_rows(),
+            membership_rows(),
             validation_rows,
-            check_canceled,
+            check_work,
         )
     except Exception:
         policy_store.fail_generation(connection, generation_id)
@@ -1866,23 +1974,16 @@ def record_upgrade_feedback(
     )
 
 
-def predict_absolute_edit(
+def _prepare_absolute_edit(
     *,
     embedding: Any,
     metadata: dict[str, Any],
-    current_settings: dict[str, Any] | None,
-    strength: float = 1.0,
-    policy_override: str | None = None,
-    profile_mode: str = "suggest",
-    hdr_mode: str = "suggest",
-    source_provenance: str = "unknown",
-    generation_id: str | None = None,
-) -> PolicyPrediction | None:
-    artifacts = (
-        _load_generation_artifacts(generation_id)
-        if generation_id
-        else _load_active_artifacts()
-    )
+    profile_mode: str,
+    hdr_mode: str,
+    source_provenance: str,
+    artifacts: dict[str, PartitionPolicyArtifact],
+    selector: RenderingSelectorArtifact | None,
+) -> _PreparedAbsoluteEdit | None:
     current_state = rendering_state_from_metadata(metadata)
     rendering_intent = {
         "schema_version": "rendering-state-v1",
@@ -1899,7 +2000,6 @@ def predict_absolute_edit(
         "hdr_entropy": 1.0,
         "abstention_reason": "selector_unavailable",
     }
-    selector = _load_generation_rendering_selector(generation_id)
     if selector is not None and (profile_mode != "off" or hdr_mode != "off"):
         rendering_intent = selector.select(
             embedding=embedding,
@@ -1942,15 +2042,19 @@ def predict_absolute_edit(
     if feature_names != artifact.feature_names:
         logger.warning("Policy feature schema/dimension mismatch during inference")
         return None
-    artifact_prediction = predict_partition_artifact(
-        artifact,
-        source=source,
-        metadata=effective_metadata,
-        embedding=embedding,
-        policy_override=policy_override,
-    )
-    if artifact_prediction is None:
-        return None
+    return _PreparedAbsoluteEdit(artifact, source, effective_metadata, rendering_intent)
+
+
+def _finish_absolute_edit(
+    prepared: _PreparedAbsoluteEdit,
+    artifact_prediction: PartitionArtifactPrediction,
+    *,
+    metadata: dict[str, Any],
+    current_settings: dict[str, Any] | None,
+    strength: float,
+    policy_names: dict[str, str],
+) -> PolicyPrediction:
+    artifact = prepared.artifact
     policy_index = artifact_prediction.policy_index
     target = unflatten_absolute_target(artifact_prediction.flat_target)
     absolute_target = AbsoluteTarget(
@@ -1971,7 +2075,7 @@ def predict_absolute_edit(
     return PolicyPrediction(
         generation_id=artifact.generation_id,
         policy_id=artifact.policy_ids[policy_index],
-        policy_name=_custom_policy_names().get(
+        policy_name=policy_names.get(
             artifact.policy_ids[policy_index],
             artifact.policy_names[policy_index],
         ),
@@ -1981,8 +2085,182 @@ def predict_absolute_edit(
         target=target,
         applied=applied,
         example_count=len(artifact.example_photo_ids[policy_index]),
-        rendering_intent=rendering_intent,
+        rendering_intent=prepared.rendering_intent,
     )
+
+
+def predict_absolute_edit(
+    *,
+    embedding: Any,
+    metadata: dict[str, Any],
+    current_settings: dict[str, Any] | None,
+    strength: float = 1.0,
+    policy_override: str | None = None,
+    profile_mode: str = "suggest",
+    hdr_mode: str = "suggest",
+    source_provenance: str = "unknown",
+    generation_id: str | None = None,
+) -> PolicyPrediction | None:
+    artifacts = (
+        _load_generation_artifacts(generation_id)
+        if generation_id
+        else _load_active_artifacts()
+    )
+    prepared = _prepare_absolute_edit(
+        embedding=embedding,
+        metadata=metadata,
+        profile_mode=profile_mode,
+        hdr_mode=hdr_mode,
+        source_provenance=source_provenance,
+        artifacts=artifacts,
+        selector=_load_generation_rendering_selector(generation_id),
+    )
+    if prepared is None:
+        return None
+    artifact_prediction = predict_partition_artifact(
+        prepared.artifact,
+        source=prepared.source,
+        metadata=prepared.effective_metadata,
+        embedding=embedding,
+        policy_override=policy_override,
+    )
+    if artifact_prediction is None:
+        return None
+    return _finish_absolute_edit(
+        prepared,
+        artifact_prediction,
+        metadata=metadata,
+        current_settings=current_settings,
+        strength=strength,
+        policy_names=_custom_policy_names(),
+    )
+
+
+def predict_absolute_edits(
+    queries: list[dict[str, Any]], *, generation_id: str
+) -> list[PolicyPrediction | None | Exception]:
+    if not queries:
+        return []
+    artifacts = _load_generation_artifacts(generation_id)
+    selector = _load_generation_rendering_selector(generation_id)
+    policy_names = _custom_policy_names()
+    results: list[PolicyPrediction | None | Exception] = [None] * len(queries)
+    partitions: dict[str, list[tuple[int, _PreparedAbsoluteEdit]]] = {}
+    for index, query in enumerate(queries):
+        try:
+            prepared = _prepare_absolute_edit(
+                embedding=query["embedding"],
+                metadata=query["metadata"],
+                profile_mode=query.get("profile_mode", "suggest"),
+                hdr_mode=query.get("hdr_mode", "suggest"),
+                source_provenance=query.get("source_provenance", "unknown"),
+                artifacts=artifacts,
+                selector=selector,
+            )
+            if prepared is not None:
+                partitions.setdefault(prepared.artifact.partition_key, []).append(
+                    (index, prepared)
+                )
+        except Exception as exc:
+            results[index] = exc
+
+    def finish(
+        index: int,
+        prepared: _PreparedAbsoluteEdit,
+        prediction: PartitionArtifactPrediction | None,
+    ) -> None:
+        if prediction is not None:
+            query = queries[index]
+            results[index] = _finish_absolute_edit(
+                prepared,
+                prediction,
+                metadata=query["metadata"],
+                current_settings=query["current_settings"],
+                strength=query.get("strength", 1.0),
+                policy_names=policy_names,
+            )
+
+    def fallback(
+        rows: list[
+            tuple[int, _PreparedAbsoluteEdit, np.ndarray, PolicyAssignment, int, float]
+        ],
+    ) -> None:
+        for index, prepared, source, _assignment, _policy_index, _confidence in rows:
+            try:
+                query = queries[index]
+                finish(
+                    index,
+                    prepared,
+                    predict_partition_artifact(
+                        prepared.artifact,
+                        source=source,
+                        metadata=prepared.effective_metadata,
+                        embedding=query["embedding"],
+                        policy_override=query.get("policy_override"),
+                    ),
+                )
+            except Exception as exc:
+                results[index] = exc
+
+    for partition_rows in partitions.values():
+        by_policy: dict[
+            int,
+            list[
+                tuple[
+                    int, _PreparedAbsoluteEdit, np.ndarray, PolicyAssignment, int, float
+                ]
+            ],
+        ] = {}
+        for index, prepared in partition_rows:
+            try:
+                admission = _admit_partition_prediction(
+                    prepared.artifact,
+                    prepared.source,
+                    queries[index].get("policy_override"),
+                )
+                if admission is not None:
+                    source, assignment, policy_index, confidence = admission
+                    by_policy.setdefault(policy_index, []).append(
+                        (index, prepared, source, assignment, policy_index, confidence)
+                    )
+            except Exception as exc:
+                results[index] = exc
+        for policy_index, rows in by_policy.items():
+            artifact = rows[0][1].artifact
+            try:
+                predicted = np.asarray(
+                    artifact.calibrators[policy_index].predict(
+                        np.stack([row[2] for row in rows]),
+                        categories=[
+                            _categories(row[1].effective_metadata) for row in rows
+                        ],
+                    )
+                )
+                if predicted.shape != (len(rows), len(artifact.target_keys)):
+                    raise ValueError(
+                        "calibrator returned a mismatched prediction batch"
+                    )
+            except Exception:
+                fallback(rows)
+                continue
+            for row, predicted_row in zip(rows, predicted, strict=True):
+                index, prepared, _source, assignment, policy_index, confidence = row
+                try:
+                    finish(
+                        index,
+                        prepared,
+                        _finish_partition_prediction(
+                            artifact,
+                            predicted_row,
+                            policy_index=policy_index,
+                            confidence=confidence,
+                            assignment=assignment,
+                            embedding=queries[index]["embedding"],
+                        ),
+                    )
+                except Exception as exc:
+                    results[index] = exc
+    return results
 
 
 def has_compatible_policy_partition(
@@ -2008,6 +2286,29 @@ def predict_partition_artifact(
     policy_override: str | None = None,
 ) -> PartitionArtifactPrediction | None:
     """Run production inference against an in-memory partition artifact."""
+    admission = _admit_partition_prediction(artifact, source, policy_override)
+    if admission is None:
+        return None
+    source, assignment, policy_index, confidence = admission
+    predicted = artifact.calibrators[policy_index].predict(
+        source[np.newaxis, :],
+        categories=[_categories(metadata)],
+    )[0]
+    return _finish_partition_prediction(
+        artifact,
+        predicted,
+        policy_index=policy_index,
+        confidence=confidence,
+        assignment=assignment,
+        embedding=embedding,
+    )
+
+
+def _admit_partition_prediction(
+    artifact: PartitionPolicyArtifact,
+    source: np.ndarray,
+    policy_override: str | None,
+) -> tuple[np.ndarray, PolicyAssignment, int, float] | None:
     source = np.asarray(source, dtype=np.float64).reshape(-1)
     if source.shape != (len(artifact.feature_names),) or not np.all(
         np.isfinite(source)
@@ -2027,10 +2328,18 @@ def predict_partition_artifact(
             return None
         policy_index = assignment.policy_index
         confidence = assignment.confidence
-    predicted = artifact.calibrators[policy_index].predict(
-        source[np.newaxis, :],
-        categories=[_categories(metadata)],
-    )[0]
+    return source, assignment, policy_index, confidence
+
+
+def _finish_partition_prediction(
+    artifact: PartitionPolicyArtifact,
+    predicted: np.ndarray,
+    *,
+    policy_index: int,
+    confidence: float,
+    assignment: PolicyAssignment,
+    embedding: Any,
+) -> PartitionArtifactPrediction:
     local_correctors = getattr(
         artifact,
         "local_correctors",
@@ -2150,6 +2459,14 @@ def _rebuild_loop() -> None:
                 if _rebuild_operation_job_id
                 else None
             )
+
+            def check_memory() -> None:
+                if operations.refresh_system_pressure()["level"] == "critical":
+                    raise operations.ResourceBudgetExceeded(
+                        "Not enough available memory to rebuild editing policies; "
+                        "free memory and retry."
+                    )
+
             with operations.admission.acquire(
                 {
                     "cpu_prepare": cpu_claim,
@@ -2162,6 +2479,7 @@ def _rebuild_loop() -> None:
                 result = rebuild_active_generation(
                     progress=update_progress,
                     cancel_requested=(cancel_signal.is_set if cancel_signal else None),
+                    check_memory=check_memory,
                 )
         except InterruptedError as exc:
             logger.info("Policy v2 rebuild canceled: %s", exc)

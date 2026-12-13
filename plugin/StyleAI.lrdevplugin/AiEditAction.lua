@@ -975,7 +975,9 @@ function AiEditAction.run()
 						runLog,
 						string.format("- %s: SKIPPED: %s", fileName, res.skipMessage or "Policy abstained")
 					)
-					finishOperationItem(photoIdsByIndex[index], "succeeded", nil)
+					if not res.response or res.response.skip_reason ~= "operation_item_already_terminal" then
+						finishOperationItem(photoIdsByIndex[index], "succeeded", nil)
+					end
 				elseif not res.continueProcessing then
 					if res.errorMsg then
 						table.insert(errorMessages, res.errorMsg)

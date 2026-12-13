@@ -9,11 +9,13 @@ source of truth for another photo.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import math
 import os
+import threading
 from typing import Any, Iterable
 
 import numpy as np
@@ -22,7 +24,7 @@ from .policy_features import SOURCE_METRIC_KEYS
 from .source_embeddings import RAW_PREVIEW_PROVENANCE
 
 
-GROUPING_SCHEMA_VERSION = "edit-burst-group-v1"
+GROUPING_SCHEMA_VERSION = "edit-burst-group-v2"
 REUSE_POLICY_VERSION = "edit-burst-reuse-v1"
 THRESHOLD_VERSION = "edit-burst-thresholds-v1"
 
@@ -108,6 +110,52 @@ class BurstEvidence:
     policy_id: str | None = None
     confidence: float | None = None
     entropy: float | None = None
+
+
+@dataclass(frozen=True)
+class BurstBoundary:
+    representative: BurstEvidence
+    group_id: str
+    group_size: int
+
+
+_BOUNDARY_LIMIT = 16
+_boundaries: OrderedDict[tuple[str, str, str], tuple[float, BurstBoundary | None]] = (
+    OrderedDict()
+)
+_boundary_lock = threading.Lock()
+
+
+def get_boundary(
+    key: tuple[str, str, str],
+) -> tuple[float, BurstBoundary | None] | None:
+    with _boundary_lock:
+        value = _boundaries.get(key)
+        if value is not None:
+            _boundaries.move_to_end(key)
+        return value
+
+
+def set_boundary(
+    key: tuple[str, str, str], max_capture_time: float, boundary: BurstBoundary | None
+) -> None:
+    with _boundary_lock:
+        _boundaries[key] = (max_capture_time, boundary)
+        _boundaries.move_to_end(key)
+        while len(_boundaries) > _BOUNDARY_LIMIT:
+            _boundaries.popitem(last=False)
+
+
+def clear_boundary(key: tuple[str, str, str]) -> None:
+    with _boundary_lock:
+        _boundaries.pop(key, None)
+
+
+def clear_job_boundaries(db_path: str, job_id: str) -> None:
+    with _boundary_lock:
+        for key in list(_boundaries):
+            if key[:2] == (db_path, job_id):
+                del _boundaries[key]
 
 
 @dataclass(frozen=True)
@@ -256,6 +304,15 @@ def _candidate_rejection(
     return None, capture_delta, distance
 
 
+def eligible_boundary_anchor(evidence: BurstEvidence) -> bool:
+    return bool(
+        _finite(evidence.capture_time) is not None
+        and evidence.policy_id
+        and evidence.hard_partition_key
+        and _candidate_rejection(evidence, evidence)[0] is None
+    )
+
+
 def _stable_group_id(operation_id: str, photo_ids: Iterable[str]) -> str:
     encoded = json.dumps(
         {
@@ -345,7 +402,7 @@ def build_candidate_groups(
             indices,
             key=lambda index: (
                 float(evidence[index].capture_time or 0.0),
-                evidence[index].photo_id,
+                index,
             ),
         )
         for offset in range(0, len(ordered), MAX_GROUP_SIZE):
@@ -371,122 +428,187 @@ def build_candidate_groups(
     return groups, diagnostics
 
 
+def _member_decision(
+    member: BurstEvidence,
+    representative: BurstEvidence,
+    group_id: str,
+    group_size: int,
+) -> BurstDecision:
+    distance = cosine_distance(representative, member)
+    capture_delta = (
+        abs(float(representative.capture_time) - float(member.capture_time))
+        if representative.capture_time is not None and member.capture_time is not None
+        else None
+    )
+    metric_deltas = _metric_deltas(representative, member)
+    agreement = {
+        "representative_policy_id": representative.policy_id,
+        "member_policy_id": member.policy_id,
+        "same_policy": bool(
+            representative.policy_id and representative.policy_id == member.policy_id
+        ),
+        "same_partition": bool(
+            representative.hard_partition_key
+            and representative.hard_partition_key == member.hard_partition_key
+        ),
+        "member_confidence": member.confidence,
+        "member_entropy": member.entropy,
+    }
+    anchor = member.photo_id == representative.photo_id
+    tier = "independent"
+    reason = "representative_anchor" if anchor else None
+    moderate = (
+        not anchor
+        and distance is not None
+        and distance <= POLICY_COHERENT_MAX_DISTANCE
+        and capture_delta is not None
+        and capture_delta <= POLICY_COHERENT_MAX_SECONDS
+        and agreement["same_policy"]
+        and agreement["same_partition"]
+        and _finite(member.confidence) is not None
+        and float(member.confidence or 0.0) >= 0.40
+        and _finite(member.entropy) is not None
+        and float(member.entropy or 0.0) <= 0.70
+    )
+    if moderate:
+        tier = "policy_coherent"
+        reason = None
+        luminance_delta = max(
+            (metric_deltas.get(key, math.inf) for key in _LUMINANCE_METRICS),
+            default=math.inf,
+        )
+        color_delta = max(
+            (metric_deltas.get(key, math.inf) for key in _COLOR_METRICS),
+            default=math.inf,
+        )
+        exposure_delta = metric_deltas.get("exposure_value", 0.0)
+        strict = (
+            exact_reuse_enabled()
+            and member.source_provenance == RAW_PREVIEW_PROVENANCE
+            and representative.source_provenance == RAW_PREVIEW_PROVENANCE
+            and distance <= GLOBAL_REUSE_MAX_DISTANCE
+            and capture_delta <= GLOBAL_REUSE_MAX_SECONDS
+            and luminance_delta <= GLOBAL_REUSE_MAX_LUMINANCE_DELTA
+            and color_delta <= GLOBAL_REUSE_MAX_COLOR_DELTA
+            and exposure_delta <= GLOBAL_REUSE_MAX_EXPOSURE_VALUE_DELTA
+        )
+        if strict:
+            tier = "global_target_reuse"
+        elif not exact_reuse_enabled():
+            reason = "exact_reuse_release_gate_disabled"
+        else:
+            reason = "strict_reuse_gate_failed"
+    elif not anchor:
+        if not agreement["same_partition"]:
+            reason = "rendering_partition_mismatch"
+        elif not agreement["same_policy"]:
+            reason = "policy_mismatch_or_ambiguity"
+        elif distance is not None and distance > POLICY_COHERENT_MAX_DISTANCE:
+            reason = "moderate_visual_gate_failed"
+        elif capture_delta is not None and capture_delta > POLICY_COHERENT_MAX_SECONDS:
+            reason = "moderate_temporal_gate_failed"
+        else:
+            reason = "moderate_admission_failed"
+    return BurstDecision(
+        photo_id=member.photo_id,
+        tier=tier,
+        fallback_reason=reason,
+        group_id=group_id,
+        representative_photo_id=representative.photo_id,
+        group_size=group_size,
+        capture_delta_seconds=round(capture_delta, 6)
+        if capture_delta is not None
+        else None,
+        cosine_distance=round(distance, 6) if distance is not None else None,
+        source_metric_deltas=metric_deltas,
+        policy_agreement=agreement,
+    )
+
+
 def decide_reuse_tiers(
-    evidence: list[BurstEvidence], operation_id: str
+    evidence: list[BurstEvidence],
+    operation_id: str,
+    *,
+    boundary: BurstBoundary | None = None,
+    tail_photo_id: str | None = None,
+    continuation_limit: int | None = None,
 ) -> tuple[dict[str, BurstDecision], dict[str, Any]]:
     """Assign a monotonic tier after every photo has independent policy evidence."""
     decisions = {
         item.photo_id: BurstDecision(photo_id=item.photo_id) for item in evidence
     }
-    groups, diagnostics = build_candidate_groups(evidence, operation_id)
-    tier_counts = {
-        "independent": len(evidence),
-        "policy_coherent": 0,
-        "global_target_reuse": 0,
-    }
+    continuing: list[BurstEvidence] = []
+    if boundary is not None and coherence_enabled():
+        ordered = sorted(
+            (
+                index
+                for index, item in enumerate(evidence)
+                if _finite(item.capture_time) is not None
+            ),
+            key=lambda index: (float(evidence[index].capture_time), index),
+        )
+        if continuation_limit is not None:
+            ordered = ordered[:continuation_limit]
+        for index in ordered:
+            member = evidence[index]
+            if boundary.group_size + len(continuing) >= MAX_GROUP_SIZE:
+                break
+            reason, _, _ = _candidate_rejection(boundary.representative, member)
+            decision = _member_decision(
+                member,
+                boundary.representative,
+                boundary.group_id,
+                boundary.group_size + 1,
+            )
+            if reason is not None or decision.tier not in {
+                "policy_coherent",
+                "global_target_reuse",
+            }:
+                break
+            continuing.append(member)
+    continued_ids = {item.photo_id for item in continuing}
+    remaining = [item for item in evidence if item.photo_id not in continued_ids]
+    groups, diagnostics = build_candidate_groups(remaining, operation_id)
+    if continuing:
+        total_size = boundary.group_size + len(continuing)
+        diagnostics["accepted_group_count"] += 1
+        diagnostics["group_sizes"].insert(0, total_size)
+        for member in continuing:
+            decision = _member_decision(
+                member, boundary.representative, boundary.group_id, total_size
+            )
+            if decision.tier == "global_target_reuse":
+                decision = replace(
+                    decision,
+                    tier="policy_coherent",
+                    fallback_reason="cross_request_exact_reuse_disabled",
+                )
+            decisions[member.photo_id] = decision
     for group in groups:
-        representative_index = _medoid(group, evidence)
-        representative = evidence[representative_index]
+        representative = remaining[_medoid(group, remaining)]
         group_id = _stable_group_id(
-            operation_id, (evidence[index].photo_id for index in group)
+            operation_id, (remaining[index].photo_id for index in group)
         )
         for index in group:
-            member = evidence[index]
-            distance = cosine_distance(representative, member)
-            capture_delta = (
-                abs(float(representative.capture_time) - float(member.capture_time))
-                if representative.capture_time is not None
-                and member.capture_time is not None
-                else None
+            member = remaining[index]
+            decisions[member.photo_id] = _member_decision(
+                member, representative, group_id, len(group)
             )
-            metric_deltas = _metric_deltas(representative, member)
-            agreement = {
-                "representative_policy_id": representative.policy_id,
-                "member_policy_id": member.policy_id,
-                "same_policy": bool(
-                    representative.policy_id
-                    and representative.policy_id == member.policy_id
-                ),
-                "same_partition": bool(
-                    representative.hard_partition_key
-                    and representative.hard_partition_key == member.hard_partition_key
-                ),
-                "member_confidence": member.confidence,
-                "member_entropy": member.entropy,
-            }
-            tier = "independent"
-            reason = "representative_anchor" if index == representative_index else None
-            moderate = (
-                index != representative_index
-                and distance is not None
-                and distance <= POLICY_COHERENT_MAX_DISTANCE
-                and capture_delta is not None
-                and capture_delta <= POLICY_COHERENT_MAX_SECONDS
-                and agreement["same_policy"]
-                and agreement["same_partition"]
-                and _finite(member.confidence) is not None
-                and float(member.confidence or 0.0) >= 0.40
-                and _finite(member.entropy) is not None
-                and float(member.entropy or 0.0) <= 0.70
+    if tail_photo_id is not None and coherence_enabled():
+        tail = next((item for item in evidence if item.photo_id == tail_photo_id), None)
+        if (
+            tail is not None
+            and decisions[tail_photo_id].group_id is None
+            and eligible_boundary_anchor(tail)
+        ):
+            decisions[tail_photo_id] = _member_decision(
+                tail, tail, _stable_group_id(operation_id, [tail_photo_id]), 1
             )
-            if moderate:
-                tier = "policy_coherent"
-                reason = None
-                luminance_delta = max(
-                    (metric_deltas.get(key, math.inf) for key in _LUMINANCE_METRICS),
-                    default=math.inf,
-                )
-                color_delta = max(
-                    (metric_deltas.get(key, math.inf) for key in _COLOR_METRICS),
-                    default=math.inf,
-                )
-                exposure_delta = metric_deltas.get("exposure_value", 0.0)
-                strict = (
-                    exact_reuse_enabled()
-                    and member.source_provenance == RAW_PREVIEW_PROVENANCE
-                    and representative.source_provenance == RAW_PREVIEW_PROVENANCE
-                    and distance <= GLOBAL_REUSE_MAX_DISTANCE
-                    and capture_delta <= GLOBAL_REUSE_MAX_SECONDS
-                    and luminance_delta <= GLOBAL_REUSE_MAX_LUMINANCE_DELTA
-                    and color_delta <= GLOBAL_REUSE_MAX_COLOR_DELTA
-                    and exposure_delta <= GLOBAL_REUSE_MAX_EXPOSURE_VALUE_DELTA
-                )
-                if strict:
-                    tier = "global_target_reuse"
-                elif not exact_reuse_enabled():
-                    reason = "exact_reuse_release_gate_disabled"
-                else:
-                    reason = "strict_reuse_gate_failed"
-            elif index != representative_index:
-                if not agreement["same_partition"]:
-                    reason = "rendering_partition_mismatch"
-                elif not agreement["same_policy"]:
-                    reason = "policy_mismatch_or_ambiguity"
-                elif distance is not None and distance > POLICY_COHERENT_MAX_DISTANCE:
-                    reason = "moderate_visual_gate_failed"
-                elif (
-                    capture_delta is not None
-                    and capture_delta > POLICY_COHERENT_MAX_SECONDS
-                ):
-                    reason = "moderate_temporal_gate_failed"
-                else:
-                    reason = "moderate_admission_failed"
-            tier_counts["independent"] -= 1 if tier != "independent" else 0
-            tier_counts[tier] += 1 if tier != "independent" else 0
-            decisions[member.photo_id] = BurstDecision(
-                photo_id=member.photo_id,
-                tier=tier,
-                fallback_reason=reason,
-                group_id=group_id,
-                representative_photo_id=representative.photo_id,
-                group_size=len(group),
-                capture_delta_seconds=(
-                    round(capture_delta, 6) if capture_delta is not None else None
-                ),
-                cosine_distance=(round(distance, 6) if distance is not None else None),
-                source_metric_deltas=metric_deltas,
-                policy_agreement=agreement,
-            )
+    tier_counts = {
+        tier: sum(decision.tier == tier for decision in decisions.values())
+        for tier in ("independent", "policy_coherent", "global_target_reuse")
+    }
+    diagnostics["continued_member_count"] = len(continuing)
     diagnostics["tier_counts"] = tier_counts
     diagnostics["grouping_schema_version"] = GROUPING_SCHEMA_VERSION
     diagnostics["reuse_policy_version"] = REUSE_POLICY_VERSION
