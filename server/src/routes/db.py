@@ -8,6 +8,7 @@ migrating old photo IDs, and pruning orphaned records.
 from flask import Blueprint, jsonify, request
 import os
 import shutil
+import tempfile
 
 from config import logger
 from services import db as service_db
@@ -38,7 +39,7 @@ def backup_database():
     try:
         data = request.get_json(silent=True) or {}
         output_path = data.get("output_path")
-        if not output_path:
+        if not isinstance(output_path, str) or not output_path.strip():
             return jsonify(
                 {"results": None, "error": "output_path is required", "warning": None}
             ), 400
@@ -54,17 +55,17 @@ def backup_database():
 
         # Publish the export atomically so a canceled/failed copy is never
         # mistaken for a valid backup.
-        partial_output_path = output_path + ".partial"
         try:
-            shutil.copy2(zip_path, partial_output_path)
-            os.replace(partial_output_path, output_path)
+            # Stage on the destination volume without touching another export.
+            with tempfile.TemporaryDirectory(
+                dir=os.path.dirname(os.path.abspath(output_path))
+            ) as staging:
+                partial_output_path = os.path.join(staging, "backup.zip")
+                shutil.copy2(zip_path, partial_output_path)
+                os.replace(partial_output_path, output_path)
         finally:
             try:
                 os.remove(zip_path)
-            except OSError:
-                pass
-            try:
-                os.remove(partial_output_path)
             except OSError:
                 pass
 
@@ -111,8 +112,16 @@ def prune_database():
         data = request.get_json(silent=True) or {}
         valid_photo_ids = data.get("valid_photo_ids")
 
-        if not isinstance(valid_photo_ids, list):
-            return jsonify({"error": "valid_photo_ids must be a list of strings"}), 400
+        if (
+            not isinstance(valid_photo_ids, list)
+            or not valid_photo_ids
+            or any(
+                not isinstance(pid, str) or not pid.strip() for pid in valid_photo_ids
+            )
+        ):
+            return jsonify(
+                {"error": "valid_photo_ids must be a nonempty list of nonblank strings"}
+            ), 400
 
         with operations.admission.acquire(
             {

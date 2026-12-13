@@ -610,19 +610,112 @@ def test_batch_failure_containing_skipped_is_not_a_skip(
     assert items == {"bad": "failed", "good": "succeeded"}
 
 
-def test_delete_training_clears_examples_and_derived_policies(client, mocker):
+@pytest.fixture(params=["/training", "/training/all"])
+def clear_url(request):
+    return request.param
+
+
+@pytest.fixture
+def deletion_store(monkeypatch, mocker):
+    from services import training
+
+    # Make the second read a real page boundary without creating 1001 vectors.
+    monkeypatch.setattr(training, "TRAINING_PAGE_SIZE", 2)
+    remaining = ["a", "b", "c"]
+    collection = mocker.Mock()
+    collection.count.side_effect = lambda: len(remaining)
+
+    def page(*, include, limit, offset):
+        assert limit == 2 and offset == 0
+        return {"ids": remaining[offset : offset + limit]}
+
+    def delete(*, ids):
+        for photo_id in ids:
+            remaining.remove(photo_id)
+
+    collection.get.side_effect = page
+    collection.delete.side_effect = delete
+    monkeypatch.setattr(training, "_training_collection", collection)
     backup = mocker.patch("services.db.create_persistent_backup")
     reset = mocker.patch("services.policy_runtime.reset_policy_state", return_value=3)
-    clear = mocker.patch(
-        "routes.training.training_service.clear_all_training_examples", return_value=7
+    return collection, remaining, backup, reset
+
+
+def test_delete_training_requires_backup(client, clear_url, deletion_store):
+    _, remaining, backup, reset = deletion_store
+    backup.side_effect = OSError("disk full")
+    response = client.delete(clear_url)
+    assert response.status_code == 500
+    assert response.get_json()["error"]
+    assert remaining == ["a", "b", "c"]
+    reset.assert_not_called()
+
+
+def test_delete_training_requires_available_store(client, deletion_store, mocker):
+    _, _, _, reset = deletion_store
+    mocker.patch("services.training._training_collection", None)
+    mocker.patch("services.training._ensure_initialized")
+    response = client.delete("/training/all")
+    assert response.status_code == 500
+    assert "unavailable" in response.get_json()["error"]
+    reset.assert_not_called()
+
+
+def test_delete_training_clears_all_pages_then_empty(client, clear_url, deletion_store):
+    _, remaining, backup, reset = deletion_store
+    response = client.delete(clear_url)
+    assert response.status_code == 200
+    assert response.get_json()["results"] == {
+        "status": "ok",
+        "removed": 3,
+        "styles_removed": 3,
+    }
+    assert not remaining
+    reset.assert_called_once_with()
+    backup.assert_called_once_with(reason="pre-delete-training")
+    assert client.delete(clear_url).get_json()["results"]["removed"] == 0
+
+
+@pytest.mark.parametrize(
+    "failure", ["first_read", "second_read", "write", "incomplete", "no_op"]
+)
+def test_delete_training_never_reports_partial_success(
+    client, clear_url, deletion_store, failure
+):
+    from chromadb.errors import InternalError
+
+    collection, remaining, _, reset = deletion_store
+    read, delete = collection.get.side_effect, collection.delete.side_effect
+    if failure == "first_read":
+        collection.get.side_effect = InternalError("failed read")
+    elif failure == "second_read":
+        collection.get.side_effect = [{"ids": ["a", "b"]}, InternalError("failed read")]
+    elif failure == "write":
+        collection.delete.side_effect = InternalError("failed delete")
+    elif failure == "no_op":
+        collection.delete.side_effect = [
+            None,
+            AssertionError("must stop after a silent failure"),
+        ]
+    else:
+        collection.get.side_effect = [{"ids": ["a", "b"]}, {"ids": []}]
+
+    response = client.delete(clear_url)
+    assert response.status_code == 500
+    data = response.get_json()
+    assert data["results"] is None and data["error"]
+    if failure == "first_read":
+        reset.assert_not_called()
+    else:
+        reset.assert_called_once_with()
+        assert "backup" in data["error"].lower()
+    assert remaining == (
+        ["c"] if failure in ("second_read", "incomplete") else ["a", "b", "c"]
     )
 
-    response = client.delete("/training")
-
-    assert response.status_code == 200
-    payload = response.get_json()["results"]
-    assert payload["removed"] == 7
-    assert payload["styles_removed"] == 3
-    reset.assert_called_once_with()
-    clear.assert_called_once_with()
-    backup.assert_called_once_with(reason="pre-delete-training")
+    if failure == "no_op":
+        assert collection.get.call_count == 1
+    collection.get.side_effect, collection.delete.side_effect = read, delete
+    expected = len(remaining)
+    assert client.delete(clear_url).get_json()["results"]["removed"] == expected
+    assert not remaining
