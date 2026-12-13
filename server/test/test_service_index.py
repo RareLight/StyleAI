@@ -5,14 +5,18 @@ batch processing flow and cancellation handling, and keyword flattening.
 """
 
 import io
+import json
 import unittest
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
+
 import numpy as np
+import pytest
 from PIL import Image
 
+from providers.base import MetadataGenerationResponse
 from services import index as index_service
-from services import source_embeddings
+from services import metadata, source_embeddings
 from services.index import (
     _decode_worker_count,
     _flatten_keywords,
@@ -20,6 +24,8 @@ from services.index import (
     _decode_image,
     process_image_task,
 )
+from styleai_server import app
+from utils.request_parsing import _extract_options
 
 
 def make_dummy_jpeg(width=1500, height=1200, color=(100, 150, 200)) -> bytes:
@@ -98,6 +104,184 @@ class TestImageDecodingAndGrayscale(unittest.TestCase):
         self.assertIsNone(img)
 
 
+@pytest.fixture
+def offline_provider(mocker):
+    # Keep batch dispatch and per-image request construction real. Prevent discovery
+    # from probing any of the locally configured providers, even for embedding runs.
+    mocker.patch.object(metadata.AnalysisService, "_initialize_providers")
+    service = metadata.AnalysisService()
+    provider = mocker.Mock()
+    service.providers["ollama"] = provider
+    service.set_active_provider("ollama")
+    mocker.patch.object(metadata, "_analysis_service", service)
+    provider.generate_metadata.side_effect = lambda request: MetadataGenerationResponse(
+        uuid=request.uuid,
+        success=True,
+        title=f"title {request.uuid}",
+        caption=f"caption {request.uuid}",
+        alt_text=f"alt {request.uuid}",
+        keywords=[request.uuid],
+    )
+    return provider
+
+
+def test_exif_location_fallback_on_exception(mocker, offline_provider):
+    chroma = mocker.patch.object(index_service, "chroma_service")
+    chroma.collection.get.return_value = {"ids": []}
+    get_model = mocker.patch("server_lifecycle.get_model")
+    get_processor = mocker.patch("server_lifecycle.get_processor")
+    first = make_dummy_jpeg(16, 16, (255, 0, 0))
+    second = make_dummy_jpeg(16, 16, (0, 0, 255))
+    location = {"city": "Santiago"}
+    extract = mocker.patch.object(
+        index_service.exif_service,
+        "extract_location_tags",
+        side_effect=[location, ValueError("EXIF parse failure")],
+    )
+    options = _extract_options(
+        {"tasks": ["metadata"], "provider": "ollama", "model": "test"}
+    )
+    images = [(first, "a", "a.jpg", "lr-a"), (second, "b", "b.jpg", "lr-b")]
+    assert process_image_task(images, options) == (2, 0, [], [])
+
+    assert [call.args[0] for call in extract.call_args_list] == [first, second]
+    get_model.assert_not_called()
+    get_processor.assert_not_called()
+    assert "location_data" not in options
+    requests = [
+        call.args[0] for call in offline_provider.generate_metadata.call_args_list
+    ]
+    assert len(requests) == 2
+    assert {r.uuid: (r.image_data, r.location_data) for r in requests} == {
+        "a": (first, location),
+        "b": (second, None),
+    }
+    assert chroma.add_image.call_count == 2
+    stored = {call.args[0]: call.args[2] for call in chroma.add_image.call_args_list}
+    for photo_id in ("a", "b"):
+        row = stored[photo_id]
+        assert row["uuid"] == f"lr-{photo_id}"
+        assert row["title"] == f"title {photo_id}"
+        assert row["caption"] == f"caption {photo_id}"
+        assert row["alt_text"] == f"alt {photo_id}"
+        assert json.loads(row["keywords"]) == [photo_id]
+        assert row["has_embedding"] is False
+
+
+@pytest.mark.parametrize("id_key", ["photo_ids", "lr_uuids"])
+@pytest.mark.parametrize(
+    ("tasks", "expected"),
+    [
+        (["embeddings"], ["stale", "absent", "metadata"]),
+        (["metadata"], ["absent", "vector"]),
+        (["embeddings", "metadata"], ["stale", "absent", "metadata", "vector"]),
+    ],
+)
+def test_check_unprocessed_matches_actual_writes(
+    mocker, offline_provider, id_key, tasks, expected
+):
+    pixels = make_dummy_jpeg(16, 16)
+    current = source_embeddings.stamp_metadata(
+        {"has_embedding": True}, source_embeddings.resolve_neutral_source(pixels, None)
+    )
+    # Storage order differs from request order and omits the missing photo.
+    rows = {
+        "vector": current,
+        "metadata": {**current, "has_embedding": False, "caption": "saved"},
+        "current": {**current, "title": "saved"},
+        "stale": {
+            **current,
+            "source_embedding_schema": "obsolete",
+            "alt_text": "saved",
+        },
+    }
+    chroma = mocker.patch.object(index_service, "chroma_service")
+    chroma.collection.get.return_value = {
+        "ids": list(rows),
+        "metadatas": [dict(row, uuid=f"lr-{pid}") for pid, row in rows.items()],
+    }
+    mocker.patch("server_lifecycle.get_model")
+    mocker.patch("server_lifecycle.get_processor")
+    mocker.patch.object(
+        metadata.AnalysisService,
+        "_generate_image_embeddings",
+        side_effect=lambda images, *_: [[1.0, 0.0] for _ in images],
+    )
+
+    ids = ["stale", "current", "absent", "metadata", "vector"]
+
+    def requested_ids(photo_ids):
+        return [f"lr-{pid}" for pid in photo_ids] if id_key == "lr_uuids" else photo_ids
+
+    payload = {
+        id_key: requested_ids(ids),
+        "tasks": tasks,
+        "regenerate_metadata": False,
+        "provider": "ollama",
+        "model": "test",
+    }
+    with app.test_client() as client:
+        response = client.post("/index/check-unprocessed", json=payload)
+    assert response.status_code == 200
+    results = {id_key: requested_ids(expected)}
+    if id_key == "photo_ids":
+        results["uuids"] = expected
+    assert response.get_json() == {"results": results, "error": None, "warning": None}
+
+    images = [(pixels, pid, f"{pid}.jpg", f"lr-{pid}") for pid in ids]
+    assert process_image_task(images, _extract_options(payload)) == (
+        len(ids),
+        0,
+        [],
+        [],
+    )
+    added = chroma.add_image.call_args_list
+    updated = chroma.update_image.call_args_list
+    assert [call.args[0] for call in added] == ["absent"]
+    assert sorted(call.args[0] for call in added + updated) == sorted(expected)
+    embedded = [call.args[0] for call in added if call.args[1] is not None]
+    embedded.extend(
+        call.args[0] for call in updated if call.kwargs["embedding"] is not None
+    )
+    assert sorted(embedded) == (
+        ["absent", "metadata", "stale"] if "embeddings" in tasks else []
+    )
+    generated = [
+        call.args[0].uuid for call in offline_provider.generate_metadata.call_args_list
+    ]
+    assert sorted(generated) == (["absent", "vector"] if "metadata" in tasks else [])
+
+
+@pytest.mark.parametrize("id_key", ["photo_ids", "lr_uuids"])
+def test_check_unprocessed_chunks_at_2000_ids(mocker, id_key):
+    ids = [f"id-{i}" for i in range(2001)]
+    chroma = mocker.patch.object(index_service, "chroma_service")
+    chroma.collection.get.side_effect = [
+        {"ids": [], "metadatas": []},
+        {
+            "ids": ["global" if id_key == "lr_uuids" else ids[-1]],
+            "metadatas": [{"uuid": ids[-1], "title": "already processed"}],
+        },
+    ]
+    with app.test_client() as client:
+        response = client.post(
+            "/index/check-unprocessed",
+            json={
+                id_key: ids,
+                "tasks": ["metadata"],
+                "regenerate_metadata": False,
+            },
+        )
+    assert response.status_code == 200
+    assert response.get_json()["results"][id_key] == ids[:-1]
+    assert chroma.collection.get.call_args_list == [
+        mocker.call(where={"uuid": {"$in": chunk}}, include=["metadatas"])
+        if id_key == "lr_uuids"
+        else mocker.call(ids=chunk, include=["metadatas"])
+        for chunk in (ids[:2000], ids[2000:])
+    ]
+
+
 class TestProcessImageTask(unittest.TestCase):
     @patch("server_lifecycle.GLOBAL_CANCEL_EVENT")
     def test_batch_canceled_by_watchdog(self, mock_cancel_event):
@@ -159,30 +343,7 @@ class TestProcessImageTask(unittest.TestCase):
         self.assertEqual(item_results[0]["error"], "operation job has been canceled")
         _mock_unload_model.assert_not_called()
 
-    @patch("server_lifecycle.GLOBAL_CANCEL_EVENT")
-    @patch("services.index.chroma_service")
-    @patch("services.index.exif_service")
-    def test_exif_location_fallback_on_exception(
-        self, mock_exif, mock_chroma, mock_cancel_event
-    ):
-        mock_cancel_event.is_set.return_value = False
-        mock_exif.extract_location_tags.side_effect = Exception("EXIF parse failure")
-        mock_chroma.collection.get.return_value = {"ids": []}
-
-        image_bytes = make_dummy_jpeg(200, 200)
-        triplets = [(image_bytes, "uuid-1", "test.jpg", "lr-1")]
-        # Embeddings are disabled, so no vision model is needed.
-        options = {
-            "regenerate_metadata": True,
-            "compute_embeddings": False,
-            "compute_metadata": False,
-        }
-
-        success, failure, errors, warnings = process_image_task(triplets, options)
-        self.assertEqual(success, 1)
-        self.assertEqual(failure, 0)
-        self.assertEqual(errors, [])
-
+    @pytest.mark.usefixtures("offline_provider")
     @patch("server_lifecycle.GLOBAL_CANCEL_EVENT")
     @patch("services.index.chroma_service")
     @patch("services.index.exif_service")

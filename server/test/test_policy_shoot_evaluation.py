@@ -1,9 +1,15 @@
 from copy import deepcopy
+import os
+from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
+from services import policy_frozen_reference, policy_runtime
 from services.policy_shoot_evaluation import evaluate_shoots
 from test_policy_catalog_evaluation import _catalog_examples
+from test_policy_runtime import policy_database as policy_database
 
 
 def _data():
@@ -158,3 +164,95 @@ def test_snapshot_replays_same_recipes_and_geometry():
     assert reference["fidelity"] == replay["fidelity"]
     assert reference["coverage"] == replay["coverage"]
     assert reference["intent_confusion"] == replay["intent_confusion"]
+
+
+@pytest.fixture
+def baseline_checkout(tmp_path, monkeypatch):
+    # Keep Git entirely inside the fixture, including when run from a Git hook.
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    checkout = tmp_path / "baseline"
+    source = Path(policy_runtime.__file__).resolve().parents[1]
+    for module in source.rglob("*.py"):
+        destination = checkout / "server" / "src" / module.relative_to(source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(module, destination)
+
+    # Make accidental imports from the parent checkout observable.
+    with (checkout / "server/src/services/policy_runtime.py").open("a") as module:
+        module.write(
+            "\nfrom pathlib import Path\nPath(__file__).resolve().parents[3].joinpath('imported').touch()\n"
+        )
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=checkout, text=True).strip()
+
+    git("init", "--quiet", "--template=")
+    git("add", "server/src")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "Synthetic evaluation reference",
+    )
+    return checkout, git("rev-parse", "HEAD")
+
+
+def test_frozen_reference_rejects_missing_backend(tmp_path):
+    with pytest.raises(ValueError, match="editing-policy backend"):
+        policy_frozen_reference.run_frozen_reference(tmp_path, {}, [], [], 17)
+
+
+def test_frozen_reference_rejects_dirty_backend(baseline_checkout):
+    checkout, _ = baseline_checkout
+    (checkout / "server/src/services/policy_runtime.py").write_text("# changed")
+    with pytest.raises(ValueError, match="baseline source changes"):
+        policy_frozen_reference.run_frozen_reference(checkout, {}, [], [], 17)
+
+
+@pytest.mark.extended
+def test_frozen_reference_child_predicts_held_out_photos_without_publication(
+    baseline_checkout, policy_database, mocker
+):
+    checkout, commit = baseline_checkout
+    rows, manifest = _data()
+    mocker.patch.object(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        return_value=rows[:12],
+    )
+    active = policy_runtime.rebuild_active_generation()["generation_id"]
+    models = policy_database / policy_runtime.MODEL_DIRECTORY_NAME
+
+    def snapshot():
+        return {p: p.read_bytes() for p in models.rglob("*.joblib")}
+
+    before = snapshot()
+    assert before
+    run = mocker.spy(policy_frozen_reference, "run_frozen_reference")
+    del manifest["photos"][-1]["starting_settings"]
+    report = evaluate_shoots(
+        rows, manifest, candidates=["preset"], baseline_checkout=checkout
+    )
+    frozen = report["candidates"]["frozen"]
+    assert (checkout / "imported").is_file()
+    assert frozen["build"] == commit
+    predictions = run.spy_return["predictions"]
+    assert set(predictions) == {row["photo_id"] for row in rows[28:]}
+    assert predictions[rows[-1]["photo_id"]] == {
+        "abstention_reason": "unknown_starting_state"
+    }
+    for split in ("validation", "test"):
+        assert frozen[split]["eligible"] == 14
+        assert frozen[split]["admitted"] > 0
+    policy_runtime.invalidate_runtime_cache()
+    assert policy_runtime.active_generation_id() == active
+    assert snapshot() == before

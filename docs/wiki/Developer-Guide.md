@@ -447,13 +447,14 @@ Before handoff, run:
 
 ```sh
 bash server/scripts/lint_format.sh
-cd server && uv run pytest test/
-cd .. && python scripts/validate_lrc_plugin.py
+uv run --project server --locked python server/scripts/check_suite.py regression
 ```
 
 Tests must use isolated temporary databases and mocked network/provider
-boundaries. For UI/catalog changes, build the developer plug-in, run its
-Lightroom tests, and follow `docs/UI_HUMAN_TEST_MATRIX.md` in a disposable
+boundaries. The regression command requires Lua and luac. CI uses Lua 5.1.
+See `CONTRIBUTING.md` for focused, extended and release gates. For UI or
+catalog changes, use the canonical plug-in, run its Lightroom tests from
+Help > Plug-in Extras and follow `docs/UI_HUMAN_TEST_MATRIX.md` in a disposable
 catalog.
 
 ## Release and documentation discipline

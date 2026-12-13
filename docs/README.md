@@ -7,6 +7,7 @@ architecture.
 
 ## Implementation and release-gate checklists
 
+- [Test suite hardening checklist](superpowers/plans/2026-12-13-test-suite-hardening.md) records the coverage audit, regression gates and recovery tests.
 - [Editing policy training and inference validation plan](EDITING_POLICY_VALIDATION_PLAN.md)
   records the ML audit baselines, proposed implementation, whole-shoot benchmark,
   and blind Lightroom review protocol.

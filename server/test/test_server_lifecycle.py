@@ -7,7 +7,8 @@ import threading
 import time
 import textwrap
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -252,7 +253,17 @@ def test_marker_cleanup_removes_files_owned_by_current_process(mocker, tmp_path)
     assert (tmp_path / "styleai-server.OK").exists() is False
 
 
-def test_tokenizer_fallback_does_not_reload_vision_model(mocker, tmp_path):
+@pytest.mark.extended
+def test_open_clip_model_and_tokenizer_apis_import():
+    from open_clip import create_model_and_transforms, get_tokenizer
+    from utils.open_clip_compat import wrap_tokenizer
+
+    assert callable(create_model_and_transforms)
+    assert callable(get_tokenizer)
+    assert callable(wrap_tokenizer)
+
+
+def test_tokenizer_fallback_does_not_reload_vision_model(mocker, monkeypatch, tmp_path):
     cached_dir = tmp_path / "model"
     cached_dir.mkdir()
     weights = cached_dir / "open_clip_model.safetensors"
@@ -263,38 +274,46 @@ def test_tokenizer_fallback_does_not_reload_vision_model(mocker, tmp_path):
     model_obj = MagicMock()
     processor = MagicMock()
     fallback_tokenizer = MagicMock()
-    create_model = mocker.patch(
-        "open_clip.create_model_and_transforms",
-        return_value=(model_obj, None, processor),
+    create_model = MagicMock(return_value=(model_obj, None, processor))
+    get_tokenizer = MagicMock(
+        side_effect=[
+            RuntimeError("built-in tokenizer lookup failed"),
+            fallback_tokenizer,
+        ]
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "open_clip",
+        SimpleNamespace(
+            create_model_and_transforms=create_model, get_tokenizer=get_tokenizer
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "utils.open_clip_compat",
+        SimpleNamespace(wrap_tokenizer=lambda value: value),
     )
     mocker.patch.object(server_lifecycle, "hf_hub_download", return_value=str(weights))
-    mocker.patch.object(
-        server_lifecycle,
-        "_get_open_clip_tokenizer",
-        side_effect=RuntimeError("built-in tokenizer lookup failed"),
-    )
-    fallback = mocker.patch("open_clip.get_tokenizer", return_value=fallback_tokenizer)
-    mocker.patch(
-        "utils.open_clip_compat.wrap_tokenizer", side_effect=lambda value: value
-    )
     mocker.patch.object(server_lifecycle, "get_torch_device", return_value="cpu")
-    server_lifecycle.model = None
-    server_lifecycle.processor = None
-    server_lifecycle.tokenizer = None
-    server_lifecycle._model_load_error = "earlier transient failure"
+    for name in ("model", "processor", "tokenizer", "_last_used"):
+        monkeypatch.setattr(server_lifecycle, name, None)
+    monkeypatch.setattr(
+        server_lifecycle, "_model_load_error", "earlier transient failure"
+    )
 
     server_lifecycle.load_model()
 
-    create_model.assert_called_once()
-    fallback.assert_called_once()
+    create_model.assert_called_once_with(
+        server_lifecycle.CLIP_MODEL_NAME, pretrained=str(weights)
+    )
+    assert get_tokenizer.call_args_list == [
+        call(server_lifecycle.CLIP_MODEL_NAME, local_files_only=True),
+        call(f"local-dir:{cached_dir}", local_files_only=True),
+    ]
     assert server_lifecycle.model is model_obj
     assert server_lifecycle.processor is processor
     assert server_lifecycle.tokenizer is fallback_tokenizer
     assert server_lifecycle._model_load_error is None
-
-    server_lifecycle.model = None
-    server_lifecycle.processor = None
-    server_lifecycle.tokenizer = None
 
 
 def test_cached_model_check_does_not_wait_for_model_load_lock(mocker, tmp_path):

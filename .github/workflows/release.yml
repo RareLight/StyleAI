@@ -11,16 +11,9 @@ permissions:
 
 jobs:
   validate-plugin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - name: Validate the shared Lightroom plug-in with Lua
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lua5.1
-          lua -v
-          luac -v
-          python3 scripts/validate_lrc_plugin.py
+    uses: ./.github/workflows/server-tests.yml
+    with:
+      gate: release
 
   build:
     needs: validate-plugin

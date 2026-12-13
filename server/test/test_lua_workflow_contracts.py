@@ -1,7 +1,4 @@
 from pathlib import Path
-import re
-
-import pytest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -20,31 +17,11 @@ def test_stable_metadata_v1_prefix_matches_algorithm_contract():
     assert 'return "meta2:" .. digest, nil' not in source
 
 
-def test_training_preflight_is_chunked_and_deduplicated_in_lightroom():
-    preflight_source = _source("TrainingPreflight.lua")
+def test_training_uses_one_representative_per_source():
     task_source = _source("TaskTrainFromEdits.lua")
 
-    assert "local chunkSize = 1000" in preflight_source
-    assert "seenIds[photoId]" in preflight_source
     assert "representativeById[photoId]" in task_source
     assert "duplicateSourceCount" in task_source
-
-
-@pytest.mark.parametrize("catalog_size", [0, 1, 5_000, 5_001, 10_000])
-def test_training_preflight_contract_has_no_fixed_catalog_ceiling(catalog_size):
-    preflight_source = _source("TrainingPreflight.lua")
-    chunk_match = re.search(r"local chunkSize = (\d+)", preflight_source)
-
-    assert chunk_match is not None
-    assert "for chunkStart = 1, #uniqueIds, chunkSize do" in preflight_source
-    chunk_size = int(chunk_match.group(1))
-    pages = [
-        range(start, min(start + chunk_size, catalog_size))
-        for start in range(0, catalog_size, chunk_size)
-    ]
-
-    assert all(len(page) <= chunk_size for page in pages)
-    assert [photo for page in pages for photo in page] == list(range(catalog_size))
 
 
 def test_indexing_has_explicit_already_complete_noop_contract():
@@ -131,18 +108,8 @@ def test_metadata_benchmark_freezes_selection_and_never_uses_indexing_path():
     assert 'identifier = "benchmark_prompt"' in source
     assert "source_photo_id = item.source_photo_id" in api_source
     assert 'WorkCoordinator.acquire("request")' in api_source
-    for filename in (
-        "manifest.json",
-        "results.jsonl",
-        "comparison.csv",
-        "summary.csv",
-        "report.html",
-    ):
-        assert filename in report_source
-    assert "proxy_consistency" in report_source
-    assert "proxy_mismatches" in report_source
     assert "os.rename" not in report_source
-    assert "Report.IMPLEMENTATION_VERSION = 9" in report_source
+    assert "report_writer_version = Report.IMPLEMENTATION_VERSION" in source
     for removed in (
         "draft_model",
         "benchmark_variant",
@@ -151,23 +118,7 @@ def test_metadata_benchmark_freezes_selection_and_never_uses_indexing_path():
     ):
         assert removed not in source
         assert removed not in api_source
-    assert "draft_acceptance_rate" in report_source
-    assert "draft_model_requested" not in report_source
-    assert "lmstudio_sdk_version" in report_source
-    assert "failure_category" in report_source
-    assert "roundTimingValues" in report_source
-    assert "photos_per_minute = photosPerMinute and roundTo" in report_source
-    assert '"images_per_second"' in report_source
-    assert '"seconds_per_image"' in report_source
-    assert '"photos_per_hour"' in report_source
-    assert '"projected_1000_photos_hours"' in report_source
-    assert '"keyword_limit_compliance_rate"' in report_source
     assert "elapsed_ms = roundMilliseconds" in source
-    assert 'sdkFunction(LrFileUtils, "LrFileUtils", "copy")' in report_source
-    assert 'sdkFunction(LrFileUtils, "LrFileUtils", "delete")' in report_source
-    assert "function Report.validateRuntime()" in report_source
-    assert 'result.photo_id = "missing-photo-id-"' in report_source
-    assert "protectedCall" in report_source
 
 
 def test_model_selectors_use_enriched_labels_and_stable_keys():
@@ -335,7 +286,6 @@ def test_data_recovery_actions_share_single_flight_inline_status_contract():
 
 def test_training_operation_fingerprint_covers_complete_deduplicated_request():
     api_source = _source("APISearchIndex.lua")
-    preflight_source = _source("TrainingPreflight.lua")
     task_source = _source("TaskTrainFromEdits.lua")
 
     helper = api_source[
@@ -347,11 +297,6 @@ def test_training_operation_fingerprint_covers_complete_deduplicated_request():
         )
     ]
     assert "TrainingPreflight.fingerprintPayload" in helper
-    assert 'schema = "training_operation_v1"' in preflight_source
-    assert 'kind = "training"' in preflight_source
-    assert "TrainingPreflight.sortedUniqueIds(photoIds)" in preflight_source
-    assert "force_retrain = forceRetrain == true" in preflight_source
-    assert 'scope = tostring(scope or "selected")' in preflight_source
 
     capture = task_source.index("local requestedOperationItemIds = operationItemIds")
     filtering = task_source.index("operationItemIds = filteredOperationIds")

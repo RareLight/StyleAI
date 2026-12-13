@@ -1,12 +1,15 @@
 import json
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import config
+from services import operations
 from services import policy_runtime
+from services import policy_store
 from services import source_embeddings
 from services.policy_evaluation import make_synthetic_policy_dataset
 from services.policy_local import LocalResidualCorrector
@@ -146,11 +149,97 @@ def test_generation_round_trip_and_absolute_inference(policy_database, monkeypat
     assert reloaded == policies
 
 
+@pytest.fixture
+def pinned_edit(policy_database, monkeypatch):
+    examples = _examples()
+    monkeypatch.setattr(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        lambda **_kwargs: examples,
+    )
+    query = dict(
+        embedding=examples[4]["embedding"],
+        metadata=examples[4]["metadata"].copy(),
+        current_settings={},
+    )
+    original = policy_runtime.rebuild_active_generation()["generation_id"]
+    before = policy_runtime.predict_absolute_edit(**query)
+    assert before.generation_id == original
+    job, _ = operations.create_job(
+        str(policy_database),
+        kind="edit",
+        item_ids=["probe"],
+        details={"generation_id": original},
+    )
+    for row in examples:
+        settings = json.loads(row["metadata"]["canonical_settings"])
+        settings["exposure"] += 2
+        row["metadata"]["canonical_settings"] = json.dumps(settings)
+    active = policy_runtime.rebuild_active_generation()["generation_id"]
+    policy_runtime.invalidate_runtime_cache()
+    pin = operations.get_job(str(policy_database), job["job_id"])["details"]
+    assert pin["generation_id"] == original != active
+    return query, before, active
+
+
+def test_pinned_edit_reloads_retired_model_without_replacing_active(pinned_edit):
+    query, before, active = pinned_edit
+    current = policy_runtime.predict_absolute_edit(**query)
+    assert current.generation_id == active
+    assert current.target["exposure"] != before.target["exposure"]
+    scalar = policy_runtime.predict_absolute_edit(
+        **query, generation_id=before.generation_id
+    )
+    [batched] = policy_runtime.predict_absolute_edits(
+        [query], generation_id=before.generation_id
+    )
+    for prediction in (scalar, batched):
+        assert prediction.generation_id == before.generation_id
+        assert prediction.target == before.target
+    assert policy_runtime.active_generation_id() == active
+    policy_runtime.invalidate_runtime_cache()
+    assert policy_runtime.active_generation_id() == active
+
+
+@pytest.mark.parametrize("failure", ["missing", "incompatible", "model", "selector"])
+def test_unusable_pinned_model_never_uses_active(policy_database, pinned_edit, failure):
+    query, before, active = pinned_edit
+    original = before.generation_id
+    with closing(policy_store.connect_policy_store(str(policy_database))) as db:
+        model = policy_store.list_generation_policy_models(db, original)[0]
+        path = policy_database / model["artifact_name"]
+        if failure == "incompatible":
+            db.execute(
+                "UPDATE policy_v2_generations SET feature_schema_version = 'old' "
+                "WHERE generation_id = ?",
+                (original,),
+            )
+            db.commit()
+        elif failure == "missing":
+            path.unlink()
+        else:
+            if failure == "selector":
+                path = path.with_name("rendering_selector.joblib")
+            replacement = path.parent.parent / active / path.name
+            path.write_bytes(replacement.read_bytes())
+    policy_runtime.invalidate_runtime_cache()
+    assert policy_runtime.active_generation_id() == active
+    if failure == "incompatible":
+        assert policy_runtime.predict_absolute_edits(
+            [query], generation_id=original
+        ) == [None]
+    elif failure == "missing":
+        with pytest.raises(FileNotFoundError):
+            policy_runtime.predict_absolute_edits([query], generation_id=original)
+    else:
+        with pytest.raises(ValueError, match="pinned .* artifact is invalid or stale"):
+            policy_runtime.predict_absolute_edits([query], generation_id=original)
+    assert policy_runtime.active_generation_id() == active
+
+
 def test_failed_publication_preserves_examples_and_prune_failure_preserves_files(
     policy_database, mocker
 ):
-    from services import policy_store
-
     rows = _examples()
     mocker.patch.object(
         policy_runtime.training_service,
@@ -1057,6 +1146,101 @@ def test_override_requires_absolute_gate_support():
     )
 
 
+@pytest.mark.parametrize("outcome", ["succeeded", "canceled", "failed"])
+def test_rebuild_worker_coalesces_and_releases_resources(
+    policy_database, monkeypatch, outcome
+):
+    db = str(policy_database)
+    monkeypatch.setattr(
+        policy_runtime.training_service,
+        "iter_training_examples_with_embeddings",
+        lambda **_kwargs: _examples(),
+    )
+    original = policy_runtime.rebuild_active_generation()["generation_id"]
+    assert policy_runtime._rebuild_worker is None
+    monkeypatch.setattr(policy_runtime, "_rebuild_requested", 0)
+    monkeypatch.setattr(policy_runtime, "_rebuild_status", {})
+    monkeypatch.setattr(policy_runtime, "_rebuild_operation_job_id", None)
+    monkeypatch.setattr(policy_runtime, "_rebuild_worker", None)
+    gate = operations.WorkflowMaintenanceGate()
+    admission = operations.ResourceAdmission(
+        {"cpu_prepare": 3, "training_upload": 1, "maintenance": 1},
+        maintenance_gate=gate,
+    )
+    monkeypatch.setattr(operations, "admission", admission)
+    idle = admission.snapshot()
+    pressure = {"level": "normal"}
+    monkeypatch.setattr(operations, "refresh_system_pressure", lambda: pressure)
+    entered, release = threading.Event(), threading.Event()
+    fit = policy_runtime._fit_partition
+    attempts = []
+
+    def controlled_fit(*args, **kwargs):
+        attempts.append(kwargs["generation_id"])
+        entered.set()
+        assert release.wait(10)
+        return fit(*args, **kwargs)
+
+    monkeypatch.setattr(policy_runtime, "_fit_partition", controlled_fit)
+
+    def run(expected):
+        entered.clear()
+        release.clear()
+        job_id = policy_runtime.request_rebuild()["operation_job_id"]
+        worker = policy_runtime._rebuild_worker
+        try:
+            assert entered.wait(10)
+            assert operations.get_job(db, job_id)["state"] == "running"
+            assert gate.snapshot()["maintenance_active"]
+            assert admission.snapshot()["in_use"] == {
+                "cpu_prepare": 2,
+                "training_upload": 1,
+                "maintenance": 1,
+            }
+            if expected == "canceled":
+                operations.request_cancel(db, job_id)
+            elif expected == "failed":
+                pressure["level"] = "critical"
+            elif outcome == "succeeded":
+                for _ in range(3):
+                    queued = policy_runtime.request_rebuild()
+                    assert queued["operation_job_id"] == job_id
+                    assert queued["phase"] == "waiting_for_current_rebuild"
+                    assert policy_runtime._rebuild_worker is worker
+        finally:
+            release.set()
+            worker.join(15)
+        assert not worker.is_alive()
+        assert policy_runtime._rebuild_worker is None
+        assert policy_runtime._rebuild_operation_job_id is None
+        assert admission.snapshot() == idle
+        assert not gate.snapshot()["maintenance_active"]
+        status = policy_runtime.discovery_status()
+        job = operations.get_job(db, job_id)
+        assert job["state"] == status["status"] == expected
+        assert job["completed_at"] is not None
+        assert not operations.list_active_jobs(db)
+        if expected == "succeeded":
+            assert job["details"]["generation"] == status["generation"]
+            assert status["generation"]["generation_id"] == attempts[-1]
+        elif expected == "failed":
+            assert "memory" in job["error"]
+        else:
+            assert job["cancel_requested"]
+        return job_id
+
+    first = run(outcome)
+    if outcome != "succeeded":
+        assert policy_runtime.active_generation_id() == original
+        pressure["level"] = "normal"
+        assert run("succeeded") != first
+        assert operations.get_job(db, first)["state"] == outcome
+    # Three overlapping requests trigger just one follow-up fit. An interrupted
+    # fit and its explicit retry likewise account for exactly two attempts.
+    assert len(attempts) == 2
+    assert policy_runtime.active_generation_id() == attempts[-1] != original
+
+
 def test_cancel_during_estimator_fit_preserves_active_generation(
     policy_database, mocker
 ):
@@ -1104,8 +1288,6 @@ def test_cancel_during_estimator_fit_preserves_active_generation(
 def test_memory_pressure_during_fit_preserves_generation_and_allows_retry(
     policy_database, mocker
 ):
-    from services import operations
-
     examples = _examples()
     mocker.patch.object(
         policy_runtime.training_service,
@@ -1162,8 +1344,6 @@ def test_memory_pressure_during_fit_preserves_generation_and_allows_retry(
 
 
 def test_memory_pressure_inside_policy_count_validation_propagates(mocker):
-    from services import operations
-
     checks = []
 
     def check_memory():
@@ -1194,8 +1374,6 @@ def test_memory_pressure_inside_policy_count_validation_propagates(mocker):
 
 
 def test_cancel_during_publication_rolls_back_examples(policy_database, mocker):
-    from services import policy_store
-
     examples = _examples()
     mocker.patch.object(
         policy_runtime.training_service,

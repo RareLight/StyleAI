@@ -7,7 +7,7 @@ cd "$SERVER_DIR"
 
 # ensure no linting errors
 echo "Checking for linting errors..."
-uv run ruff check src test
+uv run ruff check src test scripts/check_suite.py
 
 echo "Checking for format issues..."
-uv run ruff format --check src test
+uv run ruff format --check src test scripts/check_suite.py

@@ -1,32 +1,50 @@
-name: "Server tests"
+name: Server tests
 on:
   pull_request:
-    paths:
-      - 'server/**'
-      - 'plugin/**'
-      - 'scripts/validate_lrc_plugin.py'
-      - '.github/workflows/server-tests.yml'
+    paths-ignore: ['**/*.md']
   push:
     branches: [main]
-    paths:
-      - 'server/**'
-      - 'plugin/**'
-      - 'scripts/validate_lrc_plugin.py'
-      - '.github/workflows/server-tests.yml'
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+    inputs:
+      gate:
+        type: choice
+        options: [regression, extended, release]
+        default: extended
+  workflow_call:
+    inputs:
+      gate:
+        type: string
+        required: true
+permissions:
+  contents: read
 jobs:
   pytest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Lua 5.1 for executable tests and plug-in validation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.1
+          mkdir -p "$RUNNER_TEMP/lua51"
+          ln -s "$(command -v lua5.1)" "$RUNNER_TEMP/lua51/lua"
+          ln -s "$(command -v luac5.1)" "$RUNNER_TEMP/lua51/luac"
+          echo "$RUNNER_TEMP/lua51" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - name: Sync dependencies (locked)
+      - name: Run isolated tests, coverage and plug-in checks
         working-directory: server
-        run: uv sync --locked
-      - name: Run pytest
-        working-directory: server
-        run: uv run pytest test/ -v --cov-fail-under=50
-      - name: Validate Lightroom plugin
-        run: python3 scripts/validate_lrc_plugin.py
+        env:
+          GATE: ${{ inputs.gate || 'regression' }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          args=(--lua51)
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            args+=(--base "$BASE")
+          fi
+          uv run --locked python scripts/check_suite.py "$GATE" "${args[@]}"
