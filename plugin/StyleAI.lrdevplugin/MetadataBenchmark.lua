@@ -222,7 +222,9 @@ local function showDialog(ctx, selectedCount, models)
 							f:column(modelColumn),
 						}),
 						f:checkbox({
-							title = LOC("$$$/StyleAI/MetadataBenchmark/Warmup=Run one excluded warm-up photo per model"),
+							title = LOC(
+								"$$$/StyleAI/MetadataBenchmark/Warmup=Run one excluded warm-up photo per model"
+							),
 							value = bind("warmup"),
 						}),
 					}),
@@ -285,10 +287,15 @@ local function showDialog(ctx, selectedCount, models)
 						}),
 					}),
 					UIFactory.SettingsGroup(f, {
-						title = LOC("$$$/StyleAI/AnalyzeAndIndex/ContextOptions=Optional Context Sent to the Local Model"),
+						title = LOC(
+							"$$$/StyleAI/AnalyzeAndIndex/ContextOptions=Optional Context Sent to the Local Model"
+						),
 						f:row({
 							spacing = f:control_spacing(),
-							f:checkbox({ title = LOC("$$$/StyleAI/PluginInfoDialogSections/gps=GPS"), value = bind("submitGPS") }),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/gps=GPS"),
+								value = bind("submitGPS"),
+							}),
 							f:checkbox({
 								title = LOC("$$$/StyleAI/PluginInfoDialogSections/keywords=Keywords"),
 								value = bind("submitKeywords"),
@@ -316,11 +323,23 @@ local function showDialog(ctx, selectedCount, models)
 					}),
 					UIFactory.FormRow(f, {
 						label = LOC("$$$/StyleAI/PluginInfoDialogSections/temperature=Temperature:"),
-						f:edit_field({ value = bind("temperature"), width_in_digits = 6, precision = 2, min = 0, max = 2 }),
+						f:edit_field({
+							value = bind("temperature"),
+							width_in_digits = 6,
+							precision = 2,
+							min = 0,
+							max = 2,
+						}),
 					}),
 					UIFactory.FormRow(f, {
 						label = LOC("$$$/StyleAI/MetadataBenchmark/MaxTokens=Maximum output tokens:"),
-						f:edit_field({ value = bind("maxTokens"), width_in_digits = 6, precision = 0, min = 256, max = 8192 }),
+						f:edit_field({
+							value = bind("maxTokens"),
+							width_in_digits = 6,
+							precision = 0,
+							min = 256,
+							max = 8192,
+						}),
 					}),
 				}),
 			}),

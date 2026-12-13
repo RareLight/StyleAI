@@ -780,13 +780,30 @@ local function writeHtml(self, summaries)
 		parts[#parts + 1] = markup
 	end
 	add("<title>StyleAI · " .. title .. "</title></head><body id='top'>")
-	add("<h1>" .. title .. "</h1><p><strong>" .. html(Report.stateLabel(manifest.state)) .. "</strong> · "
-		.. html(manifest.collection_name) .. " · " .. html(settings.language) .. "</p>")
+	add(
+		"<h1>"
+			.. title
+			.. "</h1><p><strong>"
+			.. html(Report.stateLabel(manifest.state))
+			.. "</strong> · "
+			.. html(manifest.collection_name)
+			.. " · "
+			.. html(settings.language)
+			.. "</p>"
+	)
 	if manifest.run_error then
 		add('<p class="error">' .. html(manifest.run_error) .. "</p>")
 	end
 	if not manifest.proxy_consistency then
-		add('<p class="error">' .. html(LOC("$$$/StyleAI/MetadataBenchmark/Mismatch=Some models received different images for the same photo. Check manifest.json before comparing results.")) .. "</p>")
+		add(
+			'<p class="error">'
+				.. html(
+					LOC(
+						"$$$/StyleAI/MetadataBenchmark/Mismatch=Some models received different images for the same photo. Check manifest.json before comparing results."
+					)
+				)
+				.. "</p>"
+		)
 	end
 	add('<nav><a href="#review">' .. review .. " ↓</a></nav><h2>" .. performance .. "</h2>")
 	add('<div class="scroll"><table><thead><tr>')
@@ -803,7 +820,10 @@ local function writeHtml(self, summaries)
 		{ "all_requested_fields_present_rate", LOC("$$$/StyleAI/MetadataBenchmark/CompleteFields=All fields present") },
 	}
 	if settings.generate_keywords then
-		table.insert(columns, { "keyword_limit_compliance_rate", LOC("$$$/StyleAI/MetadataBenchmark/Limit=Within tag limit") })
+		table.insert(
+			columns,
+			{ "keyword_limit_compliance_rate", LOC("$$$/StyleAI/MetadataBenchmark/Limit=Within tag limit") }
+		)
 	end
 	for _, column in ipairs(columns) do
 		add("<th>" .. html(column[2]) .. "</th>")
@@ -824,11 +844,25 @@ local function writeHtml(self, summaries)
 		end
 		add("</tr>")
 	end
-	add("</tbody></table></div><p>" .. html(LOC(
-		"$$$/StyleAI/MetadataBenchmark/Reading=Timings exclude warm-ups. P95 is the time within which 95% of measured calls finished. See summary.csv and comparison.csv for more detail."
-	)) .. "</p>")
+	add(
+		"</tbody></table></div><p>"
+			.. html(
+				LOC(
+					"$$$/StyleAI/MetadataBenchmark/Reading=Timings exclude warm-ups. P95 is the time within which 95% of measured calls finished. See summary.csv and comparison.csv for more detail."
+				)
+			)
+			.. "</p>"
+	)
 	add('<h2 id="review">' .. review .. " · " .. #photoOrder .. "</h2>")
-	add("<p>" .. html(LOC("$$$/StyleAI/MetadataBenchmark/ReviewHelp=Compare the descriptions and tags with the image. Automatic checks only measure output format and completeness.")) .. "</p>")
+	add(
+		"<p>"
+			.. html(
+				LOC(
+					"$$$/StyleAI/MetadataBenchmark/ReviewHelp=Compare the descriptions and tags with the image. Automatic checks only measure output format and completeness."
+				)
+			)
+			.. "</p>"
+	)
 	local fields = {
 		{ "title", LOC("$$$/StyleAI/PluginInfoDialogSections/title=Title") },
 		{ "caption", LOC("$$$/StyleAI/PluginInfoDialogSections/caption=Caption") },
@@ -838,17 +872,45 @@ local function writeHtml(self, summaries)
 	for index, photoId in ipairs(photoOrder) do
 		local photo = byPhoto[photoId]
 		local filename = html(photo.filename or photoId)
-		add('<section id="photo-' .. index .. '"><figure><h3>' .. index .. " / " .. #photoOrder .. " · " .. filename .. "</h3><nav>")
+		add(
+			'<section id="photo-'
+				.. index
+				.. '"><figure><h3>'
+				.. index
+				.. " / "
+				.. #photoOrder
+				.. " · "
+				.. filename
+				.. "</h3><nav>"
+		)
 		if index > 1 then
-			add('<a href="#photo-' .. (index - 1) .. '">← ' .. html(LOC("$$$/StyleAI/MetadataBenchmark/Previous=Previous")) .. "</a>")
+			add(
+				'<a href="#photo-'
+					.. (index - 1)
+					.. '">← '
+					.. html(LOC("$$$/StyleAI/MetadataBenchmark/Previous=Previous"))
+					.. "</a>"
+			)
 		end
 		add('<a href="#top">' .. performance .. "</a>")
 		if index < #photoOrder then
-			add('<a href="#photo-' .. (index + 1) .. '">' .. html(LOC("$$$/StyleAI/MetadataBenchmark/Next=Next")) .. " →</a>")
+			add(
+				'<a href="#photo-'
+					.. (index + 1)
+					.. '">'
+					.. html(LOC("$$$/StyleAI/MetadataBenchmark/Next=Next"))
+					.. " →</a>"
+			)
 		end
 		add("</nav>")
 		if self.thumbnails[photoId] then
-			add('<img loading="lazy" alt="' .. filename .. '" src="data:image/jpeg;base64,' .. self.thumbnails[photoId] .. '">')
+			add(
+				'<img loading="lazy" alt="'
+					.. filename
+					.. '" src="data:image/jpeg;base64,'
+					.. self.thumbnails[photoId]
+					.. '">'
+			)
 		elseif settings.include_thumbnails then
 			add("<p>" .. html(LOC("$$$/StyleAI/MetadataBenchmark/NoThumbnail=Thumbnail unavailable")) .. "</p>")
 		end
@@ -860,7 +922,11 @@ local function writeHtml(self, summaries)
 				add("<small>" .. html(timing.benchmark_item_total_ms) .. " ms</small>")
 			end
 			if (tonumber(result.retry_count) or 0) > 0 then
-				add("<small> · " .. html(LOC("$$$/StyleAI/MetadataBenchmark/Retries=Retries ^1", tostring(result.retry_count))) .. "</small>")
+				add(
+					"<small> · "
+						.. html(LOC("$$$/StyleAI/MetadataBenchmark/Retries=Retries ^1", tostring(result.retry_count)))
+						.. "</small>"
+				)
 			end
 			if result.warning then
 				add("<p>" .. html(result.warning) .. "</p>")
