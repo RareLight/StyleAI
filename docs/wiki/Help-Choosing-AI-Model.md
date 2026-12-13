@@ -10,7 +10,6 @@ opening the model selector. Use a locally installed instruction-following vision
 
 | Runtime | Local setup | Models offered |
 | --- | --- | --- |
-| Magnitude | Start the Magnitude desktop app or run `magnitude serve`. StyleAI uses `127.0.0.1:10100/inference/v1`. | Models whose catalog entry lists image input and supports text output. |
 | llama.cpp | Run `llama-server -m MODEL.gguf --mmproj PROJECTOR.gguf --host 127.0.0.1 --port 8080` with matching local model and projector files. | Models reporting image input, including older single-model servers reporting vision in `/props`. |
 | MLX-VLM (Apple Silicon) | Run `mlx_vlm.server --model /path/to/local/vision-model --host 127.0.0.1 --port 8081`. Use a version whose `/v1/models` includes the `loaded` field. | Loaded models. When the catalog omits modalities, select a model you have verified accepts images. |
 | Unsloth Desktop (Unsloth Studio) | Start Studio on `127.0.0.1:8888`. In **Settings → API Keys → Keyless API access**, enable **Chat and inference** on the loopback listener. Load a local vision model in Studio. | Loaded local models reporting image input and text output, or the active GGUF model when Studio confirms vision support through `/props`. |

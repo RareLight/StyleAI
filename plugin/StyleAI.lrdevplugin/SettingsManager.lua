@@ -7,18 +7,20 @@ local prefs = LrPrefs.prefsForPlugin()
 
 --- Initializes all preferences with defaults if they don't exist
 function SettingsManager.initializeDefaults()
-	if prefs.activeMetadataProvider == nil then
-		local provider = nil
-		if type(prefs.modelKey) == "string" then
-			provider = string.match(prefs.modelKey, "^([^:]+)::")
+	local provider = prefs.activeMetadataProvider
+	if provider == nil and type(prefs.modelKey) == "string" then
+		provider = string.match(prefs.modelKey, "^([^:]+)::")
+	end
+	-- A removed provider must never silently redirect photos to a different runtime.
+	local selected = provider and "disabled" or Defaults.defaultMetadataProvider
+	for _, item in ipairs(Defaults.metadataProviderItems) do
+		if item.value == provider then
+			selected = provider
+			break
 		end
-		prefs.activeMetadataProvider = Defaults.defaultMetadataProvider
-		for _, item in ipairs(prefs.metadataProviderItems or Defaults.metadataProviderItems) do
-			if item.value == provider then
-				prefs.activeMetadataProvider = provider
-				break
-			end
-		end
+	end
+	if prefs.activeMetadataProvider ~= selected then
+		prefs.activeMetadataProvider = selected
 	end
 	local defaultMap = {
 		ai = "",

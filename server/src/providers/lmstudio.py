@@ -55,10 +55,6 @@ class LMStudioProvider(LLMProviderBase):
         super().__init__()
         self.host = self._normalize_host(LMSTUDIO_HOST)
         self._load_config_evidence_by_model: dict[str, dict[str, object]] = {}
-        # Warm-up discovers engine-protocol pairs whose speculative context is
-        # supplied by LM Studio's saved load configuration. Measured requests
-        # can then avoid repeating a known-invalid prediction-time override.
-        self._load_time_draft_pairs: set[tuple[str, str]] = set()
         self.timeout = 720
         # lmstudio-python's synchronous API defaults to timing out after ~60s of
         # inactivity when waiting for a response/stream event. Wire our configured
@@ -96,14 +92,6 @@ class LMStudioProvider(LLMProviderBase):
         hostname = urlsplit(f"//{host}").hostname
         return hostname == "localhost" or bool(
             hostname and (hostname == "::1" or hostname.startswith("127."))
-        )
-
-    @staticmethod
-    def _requires_load_time_speculation(exc: Exception) -> bool:
-        message = str(exc).lower()
-        return (
-            "speculativedecoding capability gap" in message
-            and "must be configured at load time" in message
         )
 
     def _resolve_host(self) -> str:
@@ -172,14 +160,6 @@ class LMStudioProvider(LLMProviderBase):
         Returns:
             MetadataGenerationResponse with generated metadata
         """
-        speculation_mode = (
-            str(
-                request.speculation_mode
-                or ("full_draft" if request.draft_model else "baseline")
-            )
-            .strip()
-            .lower()
-        )
         try:
             request_started = time.perf_counter()
             effective_host = self._resolve_host()
@@ -277,57 +257,11 @@ class LMStudioProvider(LLMProviderBase):
                     "temperature": request.temperature,
                     "maxTokens": max_tokens,
                 }
-                draft_pair = (
-                    (request.model, request.draft_model)
-                    if speculation_mode == "full_draft" and request.draft_model
-                    else None
+                response = model.respond(
+                    chat,
+                    response_format=response_schema,
+                    config=prediction_config,
                 )
-                use_saved_load_time_draft = bool(
-                    draft_pair and draft_pair in self._load_time_draft_pairs
-                )
-                if (
-                    speculation_mode == "full_draft"
-                    and request.draft_model
-                    and not use_saved_load_time_draft
-                ):
-                    prediction_config["draftModel"] = request.draft_model
-                # Integrated MTP belongs to the target artifact and is activated
-                # by LM Studio while loading that model. Never misroute its head
-                # through prediction-time ``draftModel``. ``load_time_fallback``
-                # is reserved for an explicitly selected full draft whose engine
-                # rejects prediction-time configuration.
-                load_time_fallback = use_saved_load_time_draft
-                try:
-                    response = model.respond(
-                        chat,
-                        response_format=response_schema,
-                        config=prediction_config,
-                    )
-                except Exception as exc:
-                    if (
-                        speculation_mode != "full_draft"
-                        or not request.draft_model
-                        or not self._requires_load_time_speculation(exc)
-                    ):
-                        raise
-                    # The public SDK does not expose LM Studio's engine-protocol
-                    # load fields. Retry without the prediction override so the
-                    # saved per-model load configuration can take effect. Draft
-                    # activity is verified from response statistics below.
-                    logger.info(
-                        "LM Studio requires load-time speculative decoding for "
-                        "main=%s draft=%s; retrying with saved model load settings",
-                        request.model,
-                        request.draft_model,
-                    )
-                    fallback_config = dict(prediction_config)
-                    fallback_config.pop("draftModel", None)
-                    response = model.respond(
-                        chat,
-                        response_format=response_schema,
-                        config=fallback_config,
-                    )
-                    load_time_fallback = True
                 inference_seconds = time.perf_counter() - inference_started
 
             # Extract message content
@@ -465,92 +399,13 @@ class LMStudioProvider(LLMProviderBase):
                     inference[output_key] = value
             total_draft_tokens = inference.get("total_draft_tokens")
             accepted_draft_tokens = inference.get("accepted_draft_tokens")
-            if isinstance(total_draft_tokens, int) and total_draft_tokens > 0:
-                inference["draft_acceptance_rate"] = round(
-                    int(accepted_draft_tokens or 0) / total_draft_tokens, 4
-                )
-            if request.draft_model:
-                inference["requested_draft_model"] = request.draft_model
-            inference["requested_speculation_mode"] = speculation_mode
-            if speculation_mode != "baseline":
-                inference["draft_depth"] = "lmstudio_default_not_exposed"
-            if speculation_mode == "automatic_mtp":
-                inference["speculation_configuration"] = "automatic_model_load"
-                has_draft_activity = bool(inference.get("used_draft_model")) or (
-                    isinstance(total_draft_tokens, int) and total_draft_tokens > 0
-                )
-                if has_draft_activity:
-                    inference["effective_speculation_mode"] = "automatic_mtp"
-                    inference["speculation_active_for_vision_request"] = True
-                    inference["verification_status"] = "observed"
-                else:
-                    # LM Studio can load an integrated head automatically without
-                    # exposing draft counters through the SDK. Preserve the valid
-                    # metadata response, but do not claim that MTP was active.
-                    inference["effective_speculation_mode"] = "unknown"
-                    inference["speculation_active_for_vision_request"] = "unknown"
-                    inference["verification_status"] = "runtime_managed_unreported"
-            elif load_time_fallback:
-                inference["speculation_configuration"] = "saved_load_time"
-                inference["fallback_reason"] = "engine_protocol_requires_load_time"
-                used_draft_model = inference.get("used_draft_model")
-                has_draft_activity = bool(used_draft_model) or (
-                    isinstance(total_draft_tokens, int) and total_draft_tokens > 0
-                )
-                if not has_draft_activity:
-                    inference["verification_status"] = "speculation_not_verified"
-                    return MetadataGenerationResponse(
-                        uuid=request.uuid,
-                        success=False,
-                        error=(
-                            "LM Studio full-draft speculative decoding is not active "
-                            "for the loaded main model: the retry reported no "
-                            "draft-token activity. Configure the model in LM Studio's "
-                            "load settings, unload and reload it, then rerun the benchmark."
-                        ),
-                        timing={
-                            "provider_total_ms": total_seconds * 1000.0,
-                            "image_upload_ms": upload_seconds * 1000.0,
-                            "model_load_ms": model_seconds * 1000.0,
-                            "inference_ms": inference_seconds * 1000.0,
-                            "time_to_first_token_ms": time_to_first_token * 1000.0,
-                            "tokens_per_second": float(tokens_per_second),
-                        },
-                        inference=inference,
-                    )
-                if draft_pair:
-                    self._load_time_draft_pairs.add(draft_pair)
-                inference["effective_speculation_mode"] = speculation_mode
-                inference["speculation_active_for_vision_request"] = True
-                inference["verification_status"] = "verified"
-            elif inference.get("used_draft_model") or (
-                isinstance(total_draft_tokens, int) and total_draft_tokens > 0
-            ):
-                inference["effective_speculation_mode"] = "full_draft"
-                inference["speculation_active_for_vision_request"] = True
-                inference["verification_status"] = "verified"
-            else:
-                inference["effective_speculation_mode"] = "baseline"
-                inference["speculation_active_for_vision_request"] = False
-                inference["verification_status"] = "not_applicable"
-            warning = None
             if (
-                speculation_mode == "automatic_mtp"
-                and inference["verification_status"] == "runtime_managed_unreported"
+                isinstance(total_draft_tokens, int)
+                and total_draft_tokens > 0
+                and isinstance(accepted_draft_tokens, int)
             ):
-                warning = (
-                    "LM Studio returned the vision result but exposed no draft-token "
-                    "telemetry, so automatic MTP activity could not be verified for "
-                    "this request"
-                )
-            elif request.benchmark_variant == "baseline" and (
-                inference.get("used_draft_model")
-                or (isinstance(total_draft_tokens, int) and total_draft_tokens > 0)
-            ):
-                warning = (
-                    "LM Studio reported speculative decoding during a baseline "
-                    "benchmark run; rerun this model as automatic MTP or disable its "
-                    "saved full-draft configuration"
+                inference["draft_acceptance_rate"] = round(
+                    accepted_draft_tokens / total_draft_tokens, 4
                 )
 
             return MetadataGenerationResponse(
@@ -571,7 +426,6 @@ class LMStudioProvider(LLMProviderBase):
                     "tokens_per_second": float(tokens_per_second),
                 },
                 inference=inference,
-                warning=warning,
             )
 
         except Exception as e:
@@ -585,9 +439,6 @@ class LMStudioProvider(LLMProviderBase):
                 inference={
                     "lmstudio_sdk_version": LMSTUDIO_SDK_VERSION,
                     "vision_input_present": bool(request.image_data),
-                    "requested_speculation_mode": speculation_mode,
-                    "effective_speculation_mode": "unknown",
-                    "speculation_active_for_vision_request": "unknown",
                     **self._classify_runtime_failure(e),
                 },
             )
@@ -620,12 +471,6 @@ class LMStudioProvider(LLMProviderBase):
                 "failure_stage": "generation",
                 "failure_category": "speculative_decode_runtime_failure",
                 "failure_reason": "runtime_failed_speculative_batch",
-            }
-        if LMStudioProvider._requires_load_time_speculation(exc):
-            return {
-                "failure_stage": "configuration",
-                "failure_category": "speculation_requires_load_time",
-                "failure_reason": "engine_protocol_rejected_prediction_override",
             }
         if (
             "failed to load model" in normalized
@@ -743,16 +588,6 @@ class LMStudioProvider(LLMProviderBase):
         return False
 
     @staticmethod
-    def _is_mtp_model(*identifiers: object) -> bool:
-        for identifier in identifiers:
-            if not isinstance(identifier, str):
-                continue
-            normalized = identifier.strip().lower().replace("\\", "/")
-            if re.search(r"(?:^|[/_.@-])mtp(?:$|[/_.@-])", normalized):
-                return True
-        return False
-
-    @staticmethod
     def _native_text_values(value: object, prefix: str = "") -> list[tuple[str, str]]:
         """Flatten bounded native metadata for capability evidence."""
         values: list[tuple[str, str]] = []
@@ -773,18 +608,6 @@ class LMStudioProvider(LLMProviderBase):
         elif isinstance(value, (str, int, float, bool)):
             values.append((prefix.lower(), str(value).strip().lower()))
         return values
-
-    @classmethod
-    def _native_mtp_capability(cls, native: dict) -> tuple[str, str]:
-        """Return capability only when LM Studio explicitly reports MTP evidence."""
-        for key, value in cls._native_text_values(native):
-            if "mtp" not in key and "speculative" not in key:
-                continue
-            if value in {"true", "supported", "enabled", "mtp", "draft-mtp"}:
-                return "supported", "lmstudio_native_capability"
-            if value in {"false", "unsupported", "disabled"}:
-                return "unsupported", "lmstudio_native_capability"
-        return "unknown", "runtime_probe_required"
 
     @staticmethod
     def _native_identity(native: dict, *names: str) -> str | None:
@@ -816,19 +639,13 @@ class LMStudioProvider(LLMProviderBase):
         variant = detail.get("selected_variant")
         if not quantization and variant:
             qualifiers.append(str(variant))
-        if detail.get("speculation_kind") == "mtp_integrated":
-            qualifiers.append("MTP")
-        elif detail.get("speculation_kind") == "mtp_packaged_unverified":
-            qualifiers.append("MTP package")
         return (
             f"{display_name} — {' · '.join(dict.fromkeys(qualifiers))}"
             if qualifiers
             else display_name
         )
 
-    def _list_available_model_details(
-        self, *, vision_only: bool, include_mtp_sidecars: bool = False
-    ) -> list[dict]:
+    def list_available_model_details(self) -> list[dict]:
         """List downloaded LLMs with rich labels and stable SDK inference keys."""
         try:
             effective_host = self._resolve_host()
@@ -849,20 +666,7 @@ class LMStudioProvider(LLMProviderBase):
                     native.get("selected_variant"),
                     getattr(info, "display_name", None),
                 )
-                mtp_model = self._is_mtp_model(
-                    model_key,
-                    path,
-                    native.get("display_name"),
-                    native.get("selected_variant"),
-                    getattr(info, "display_name", None),
-                )
-                native_mtp_capability, native_mtp_reason = self._native_mtp_capability(
-                    native
-                )
-                mtp_model = mtp_model or native_mtp_capability == "supported"
-                if draft_only and not include_mtp_sidecars:
-                    continue
-                if vision_only and not vision:
+                if draft_only or not vision:
                     continue
                 quantization = native.get("quantization")
                 quantization_name = (
@@ -916,44 +720,6 @@ class LMStudioProvider(LLMProviderBase):
                     detail["revision"] = revision
                 if repository:
                     detail["repository"] = repository
-                if draft_only:
-                    detail.update(
-                        {
-                            "speculation_kind": "mtp_sidecar",
-                            "speculation_capability": "unknown",
-                            "speculation_reason": "sidecar_requires_runtime_match",
-                            "speculation_configuration": "saved_load_time",
-                        }
-                    )
-                elif native_mtp_capability == "supported" or (
-                    mtp_model and detail.get("format") == "gguf"
-                ):
-                    capability, reason = native_mtp_capability, native_mtp_reason
-                    if capability == "unknown":
-                        reason = "integrated_mtp_name_hint"
-                    detail.update(
-                        {
-                            "speculation_kind": "mtp_integrated",
-                            "speculation_capability": capability,
-                            "speculation_reason": reason,
-                            "speculation_configuration": "automatic_model_load",
-                        }
-                    )
-                elif mtp_model:
-                    # A name alone cannot establish that an MLX/Safetensors
-                    # package contains a loadable MTP head. Keep it available as
-                    # a target, but do not present it as automatic MTP or as a
-                    # complete drafting model.
-                    detail.update(
-                        {
-                            "speculation_kind": "mtp_packaged_unverified",
-                            "speculation_capability": "unsupported",
-                            "speculation_reason": "mlx_mtp_runtime_unverified",
-                            "speculation_configuration": "model_package",
-                        }
-                    )
-                else:
-                    detail["speculation_kind"] = "complete_model"
                 detail["label"] = self._format_model_label(detail)
                 details.append(
                     {key: value for key, value in detail.items() if value is not None}
@@ -966,171 +732,6 @@ class LMStudioProvider(LLMProviderBase):
                 exc_info=True,
             )
             return []
-
-    def list_available_model_details(self) -> list[dict]:
-        """List vision models with rich labels and stable SDK inference keys."""
-        return self._list_available_model_details(vision_only=True)
-
-    def list_available_draft_model_details(self) -> list[dict]:
-        """List complete models only; MTP sidecars are never ordinary drafts."""
-        details = []
-        for detail in self._list_available_model_details(vision_only=False):
-            if detail.get("speculation_kind") in {
-                "mtp_integrated",
-                "mtp_sidecar",
-                "mtp_packaged_unverified",
-            }:
-                continue
-            detail["speculation_kind"] = "full_draft"
-            detail["speculation_capability"] = "unknown"
-            detail["speculation_reason"] = "lmstudio_pair_check_required"
-            details.append(detail)
-        return details
-
-    def list_unavailable_speculation_details(self) -> list[dict]:
-        """Expose hidden MTP sidecars with an explicit reason for the UI."""
-        details = self._list_available_model_details(
-            vision_only=False, include_mtp_sidecars=True
-        )
-        unavailable = []
-        for detail in details:
-            if detail.get("speculation_kind") != "mtp_sidecar":
-                continue
-            item = dict(detail)
-            item["speculation_capability"] = "unsupported"
-            item["speculation_reason"] = "sidecar_pairing_not_exposed_by_lmstudio_sdk"
-            item["message"] = (
-                "Standalone MTP heads require an exact load-time target pairing that "
-                "the installed LM Studio SDK cannot configure or verify."
-            )
-            unavailable.append(item)
-        return unavailable
-
-    def preflight_speculation(
-        self, model: str, speculation_mode: str, draft_model: str | None = None
-    ) -> dict:
-        """Fail known-invalid pairs before exporting or submitting photos."""
-        mode = str(speculation_mode or "baseline").strip().lower()
-        all_details = self._list_available_model_details(
-            vision_only=False, include_mtp_sidecars=True
-        )
-        by_key = {str(detail.get("key")): detail for detail in all_details}
-        target = by_key.get(model)
-        base = {
-            "model": model,
-            "speculation_mode": mode,
-            "draft_model": draft_model,
-        }
-        if target is None:
-            return base | {
-                "capability": "unsupported",
-                "reason": "target_not_downloaded",
-                "message": "The selected LM Studio target model is not downloaded.",
-            }
-        if mode == "baseline":
-            return base | {
-                "capability": "supported",
-                "reason": "baseline",
-                "message": "Speculative decoding is disabled for this run.",
-            }
-        if mode == "automatic_mtp":
-            if draft_model:
-                return base | {
-                    "capability": "unsupported",
-                    "reason": "automatic_mtp_does_not_use_full_draft",
-                    "message": "Automatic MTP cannot use a separate draft-model selection.",
-                }
-            if target.get("speculation_kind") != "mtp_integrated":
-                return base | {
-                    "capability": "unsupported",
-                    "reason": "target_not_integrated_mtp",
-                    "message": (
-                        "The selected target is not a complete model with integrated "
-                        "MTP tensors. Standalone mtp-* files are not selectable as drafts."
-                    ),
-                }
-            capability = str(target.get("speculation_capability") or "unknown")
-            return base | {
-                "capability": capability,
-                "reason": str(
-                    target.get("speculation_reason") or "runtime_probe_required"
-                ),
-                "message": (
-                    "LM Studio reports integrated MTP support. The runtime will "
-                    "activate it automatically while loading the target model."
-                    if capability == "supported"
-                    else "This GGUF appears to contain integrated MTP. StyleAI will "
-                    "use ordinary inference and let LM Studio activate it automatically."
-                ),
-                "target": target,
-            }
-        if mode != "full_draft":
-            return base | {
-                "capability": "unsupported",
-                "reason": "unknown_speculation_mode",
-                "message": f"Unknown speculation mode: {mode}",
-            }
-        draft = by_key.get(str(draft_model or ""))
-        if draft is None:
-            return base | {
-                "capability": "unsupported",
-                "reason": "draft_not_downloaded",
-                "message": "The selected full draft model is not downloaded.",
-            }
-        if model == draft_model:
-            return base | {
-                "capability": "unsupported",
-                "reason": "target_equals_draft",
-                "message": "A model cannot draft for itself.",
-            }
-        if draft.get("speculation_kind") == "mtp_sidecar":
-            return base | {
-                "capability": "unsupported",
-                "reason": "mtp_sidecar_is_not_full_model",
-                "message": "An mtp-* sidecar is not a complete drafting model.",
-            }
-        if target.get("format") != draft.get("format"):
-            return base | {
-                "capability": "unsupported",
-                "reason": "format_mismatch",
-                "message": "Target and draft models must use the same LM Studio runtime format.",
-            }
-        if (
-            target.get("runtime")
-            and draft.get("runtime")
-            and target.get("runtime") != draft.get("runtime")
-        ):
-            return base | {
-                "capability": "unsupported",
-                "reason": "runtime_mismatch",
-                "message": "Target and draft models must use the same LM Studio runtime.",
-            }
-        target_vocab = target.get("vocabulary_identity")
-        draft_vocab = draft.get("vocabulary_identity")
-        if target_vocab and draft_vocab and target_vocab != draft_vocab:
-            return base | {
-                "capability": "unsupported",
-                "reason": "vocabulary_mismatch",
-                "message": "LM Studio reports different tokenizer/vocabulary identities.",
-            }
-        capability = (
-            "supported" if target_vocab and target_vocab == draft_vocab else "unknown"
-        )
-        return base | {
-            "capability": capability,
-            "reason": (
-                "matching_vocabulary_identity"
-                if capability == "supported"
-                else "lmstudio_pair_check_required"
-            ),
-            "message": (
-                "The models report a matching vocabulary identity."
-                if capability == "supported"
-                else "Format checks passed; LM Studio will make the final vocabulary compatibility check."
-            ),
-            "target": target,
-            "draft": draft,
-        }
 
     def list_available_models(self) -> list[str]:
         """

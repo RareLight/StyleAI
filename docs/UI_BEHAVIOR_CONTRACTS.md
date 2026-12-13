@@ -28,11 +28,16 @@ build and no Developer Options or Debug Options wrapper preference.
 snapshots the current photo selection before opening its dialog, creates a
 uniquely named collection under **StyleAI → Benchmarks**, prepares each proxy
 once, and runs the same bytes successively through every selected local vision
-model. Generated fields are never written to Lightroom, Chroma, or learned
+model. The dialog separates **Models & Report**, **Metadata Output**, and
+**Prompt & Sampling** and keeps the estimated call count visible. Each model
+uses provider-managed decoding with at most one optional excluded warm-up.
+Generated fields are never written to Lightroom, Chroma, or learned
 editing state. Incremental JSONL plus comparison CSV, summary CSV, manifest, and
 HTML reports are written beneath the catalog-local
 `styleai.db/evaluation_reports` directory and revealed when the run finishes or
-stops with partial results.
+stops with partial results. The revealed `report.html` groups results by photo
+and includes embedded, EXIF-free thumbnails by default. The user can turn
+thumbnails off for the run. Image data stays out of the other report files.
 
 The separate **Benchmark Indexing Throughput (256+ Photos)...** command is a
 pipeline-saturation tool for preview, embedding, worker, and batch-size

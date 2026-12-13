@@ -35,12 +35,17 @@ python scripts/package_lrc_plugin.py release
 ### Local metadata model benchmark
 
 **Help → Plug-in Extras → Developer: Benchmark Local LLM Tagging &
-Metadata...** is a non-persisting evaluation harness. Select a representative
-photo set before opening it, choose
-one or more locally available Ollama or LM Studio vision models, and hold the
-prompt and generation settings constant across the run. StyleAI creates a
-uniquely named collection under **StyleAI → Benchmarks** so the evaluated set
-can be revisited without changing Lightroom's active source.
+Metadata...** compares vision models from the active local provider (Ollama,
+LM Studio, or AX Engine). Select photos before opening the dialog. StyleAI
+creates a named collection under **StyleAI → Benchmarks** so you can revisit
+the same set without changing Lightroom’s active source.
+
+1. In **Models & Report**, select one or more models. Choose whether to warm
+   each model up and whether to include thumbnails in the local HTML report.
+2. In **Metadata Output**, choose the fields, language, keyword hierarchy,
+   and optional context. All four output fields start enabled.
+3. In **Prompt & Sampling**, review the shared prompt, temperature, and output
+   token limit. Check the call estimate and choose **Run Benchmark**.
 
 Use 24–32 varied photos for a normal comparison; eight is adequate for a smoke
 test, while larger sets are better reserved for final long-run validation. The
@@ -60,37 +65,11 @@ metadata and timing per photo, and uses a catalog-local `metadata_benchmark`
 operation for cancellation. It does not write generated titles, captions, alt
 text, or keywords to Lightroom or either Chroma collection.
 
-LM Studio speculative benchmarking separates three package types. A **full
-draft model** is a complete smaller model passed through LM Studio's ordinary
-draft API; StyleAI filters known format mismatches and asks LM Studio to make the
-final vocabulary compatibility check. An **integrated-MTP GGUF** owns its
-NextN/MTP tensors and LM Studio activates them automatically while loading the
-target, so StyleAI sends an ordinary inference request without a `draftModel`
-override. Standalone `mtp-*` sidecars are not exposed as ordinary drafts because
-the public LM Studio SDK cannot verify or configure their target-specific load
-relationship safely. An MLX package merely containing `MTP` in its name is
-labelled unverified rather than being assumed compatible.
-
-Before exporting proxies, the benchmark performs a non-inference preflight and
-rejects known-invalid modes, missing models, target=self pairs, cross-format
-pairs, reported vocabulary mismatches, and automatic MTP on targets not
-identified as integrated-MTP GGUFs. Unknown full-draft compatibility may proceed
-to an excluded warm-up, and measured full-draft requests run only when LM Studio
-reports actual draft-token activity. Integrated MTP does not require those
-statistics because LM Studio may not expose counters for runtime-managed MTP.
-When counters exist, the report records the effective mode as `automatic_mtp`
-and marks activity on that vision request as observed. Without counters, the
-metadata result remains valid, but the effective mode and request-level activity
-are `unknown` with verification status `runtime_managed_unreported`; the report
-does not claim that MTP ran.
-
-StyleAI never sends an integrated head or MTP sidecar through prediction-time
-`draftModel`. It also does not claim an MTP-off comparison when LM Studio exposes
-no reliable disable control for an integrated GGUF. Reports record requested and
-effective speculation modes, automatic versus explicit-draft configuration,
-requested/used draft identity, token statistics when exposed, classified model
-load failures, and preflight evidence. Draft-only artifacts remain excluded from
-the normal vision-model selector.
+Each selected model runs once over the set. The provider controls speculative
+decoding and any draft models. StyleAI uses ordinary inference without a
+pairing check, decoding override, or extra baseline run. Provider-reported
+token counters remain available in CSV and JSONL when supplied. Missing
+counters do not imply a particular decoding mode.
 
 Direct `mlx-vlm` fallback is intentionally not automatic. A future opt-in
 provider must be installed in StyleAI's managed environment rather than imported
@@ -99,7 +78,7 @@ accelerator admission claim, use local model paths only, and isolate blocking
 generation in a terminable worker process. This avoids silently loading a second
 copy of a large model after LM Studio has already consumed accelerator memory.
 
-Reports are revealed from:
+When the run ends, StyleAI reveals `report.html` in the catalog folder under
 
 ```text
 styleai.db/evaluation_reports/llm-metadata-<timestamp>/
@@ -109,6 +88,20 @@ styleai.db/evaluation_reports/llm-metadata-<timestamp>/
   summary.csv
   report.html
 ```
+
+Open **report.html** in a browser. **Performance** shows measured timings,
+successes, failures, and output checks. **Photo review** groups titles,
+captions, alt text, and keywords from all models beside each photo. Use the
+previous and next links to compare photos, or return to the performance table.
+Warm-ups are excluded from the photo review and measured statistics.
+
+By default, the self-contained HTML file includes one JPEG thumbnail per
+reviewed photo, up to 480 pixels on the long side. It is derived from the
+same proxy sent to the model, re-encoded without EXIF outside the timed call.
+Treat the file as private. Clear **Include photo thumbnails in report.html**
+before running for a text-only report. The CSV, JSONL, and manifest contain
+no image data. If no thumbnail is available, the report keeps the model
+results and labels the missing preview.
 
 The manifest records the prompt, fixed settings, model order, stable photo IDs,
 proxy dimensions, and runtime versions without absolute source paths or image

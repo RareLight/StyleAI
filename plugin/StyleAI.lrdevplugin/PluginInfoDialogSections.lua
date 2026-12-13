@@ -26,7 +26,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.keepChecksRunning = true
 	propertyTable.periodicalUpdateCheck = prefs.periodicalUpdateCheck == true
 	propertyTable.processingLoadMode = processingLoadMode(prefs.indexingPerformanceProfile)
-	propertyTable.metadataProviderItems = prefs.metadataProviderItems or Defaults.metadataProviderItems
+	propertyTable.metadataProviderItems = Defaults.metadataProviderItems
 	propertyTable.activeMetadataProvider = prefs.activeMetadataProvider or Defaults.defaultMetadataProvider
 	propertyTable.axEngineModelRoot = prefs.axEngineModelRoot or "/Volumes/Thunderbolt/Models"
 	propertyTable.metadataProviderStatus = LOC("$$$/StyleAI/common/Checking=Checking...")
@@ -169,14 +169,15 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 		local items = {}
 		for _, item in ipairs(result.provider_items) do
 			if type(item.value) == "string" and type(item.title) == "string" then
-				local title = item.value == "disabled"
-					and LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled") or item.title
+				local title = item.title
+				if item.value == "disabled" then
+					title = LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled")
+				end
 				table.insert(items, { title = title, value = item.value })
 			end
 		end
 		if #items > 0 then
 			propertyTable.metadataProviderItems = items
-			prefs.metadataProviderItems = items
 		end
 	end
 

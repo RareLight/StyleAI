@@ -128,14 +128,19 @@ def test_tuning_can_cancel_between_candidates():
 
     rng = np.random.default_rng(7)
     checks = iter([False, True])
-    with pytest.raises(InterruptedError):
+
+    def check_canceled():
+        if next(checks):
+            raise InterruptedError("canceled")
+
+    with pytest.raises(InterruptedError, match="canceled"):
         _cross_validated_estimator(
             rng.normal(size=(24, 5)),
             rng.normal(size=(24, 4)),
             np.arange(24) % 3,
             np.ones(24),
             tune_ridge=True,
-            cancel_requested=lambda: next(checks),
+            check_canceled=check_canceled,
         )
 
 

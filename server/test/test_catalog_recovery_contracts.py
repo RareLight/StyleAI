@@ -1,13 +1,16 @@
 """Regression cases that cross the route, job ledger and storage boundaries."""
 
+import json
 from pathlib import Path
 from urllib.parse import quote
 
+import numpy as np
 import pytest
 
 import config
 import server_lifecycle
 from core.migrations import run_migrations
+from routes import training as training_route
 from services import chroma, db, operations, source_embeddings, training
 from styleai_server import app
 
@@ -182,3 +185,298 @@ def test_pressure_never_escalates_explicit_gpu_limit_or_strands_ticket(mocker):
     ):
         pytest.fail("oversized batch was admitted")
     assert admission.snapshot()["waiting"] == 0
+
+
+def _synthetic_training_source(photo_id, vector):
+    """Complete stamped RAW evidence tuple without any model or ExifTool work."""
+    source = source_embeddings.NeutralSource(
+        b"raw-" + photo_id.encode(),
+        source_embeddings.RAW_PREVIEW_PROVENANCE,
+        f"fingerprint-{photo_id}",
+    )
+    return (
+        vector,
+        b"",
+        source.provenance,
+        source_embeddings.stamp_metadata({}, source),
+    )
+
+
+def _stub_source_resolver(mocker, vectors):
+    return mocker.patch.object(
+        training_route,
+        "_resolve_training_sources_batch",
+        side_effect=lambda items, **_kwargs: {
+            photo_id: _synthetic_training_source(photo_id, vectors[photo_id])
+            for photo_id, _rendered, _filepath in items
+        },
+    )
+
+
+def _stored_training_metadata(photo_id):
+    record = training._training_collection.get(ids=[photo_id], include=["metadatas"])
+    metadatas = record.get("metadatas") or []
+    return metadatas[0] if metadatas else None
+
+
+def _seeded_metadata(photo_id, develop_settings, *, verified=True):
+    source = source_embeddings.NeutralSource(
+        b"",
+        source_embeddings.RAW_PREVIEW_PROVENANCE,
+        f"fingerprint-{photo_id}",
+    )
+    metadata = source_embeddings.stamp_metadata({}, source)
+    metadata.update(
+        {
+            "photo_id": photo_id,
+            "has_embedding": True,
+            "is_panorama": False,
+            "source_provenance": source_embeddings.RAW_PREVIEW_PROVENANCE,
+            "develop_settings": json.dumps(develop_settings),
+            "canonical_settings": "{}",
+            "captured_at": "2020-01-01 00:00:00",
+            "label": "seed",
+        }
+    )
+    if verified:
+        metadata["verified_raw_training_source"] = True
+    return metadata
+
+
+def test_add_batch_writes_exact_bounded_upsert_groups(catalog, mocker):
+    mocker.patch.object(training, "TRAINING_WRITE_BATCH_SIZE", 2)
+    vectors = {f"p{i}": [float(i + 1), 0.0] for i in range(5)}
+    resolver = _stub_source_resolver(mocker, vectors)
+    training._ensure_initialized()
+    upsert = mocker.spy(training._training_collection, "upsert")
+    chroma._ensure_initialized()
+
+    client = app.test_client()
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "examples": [
+                {"photo_id": f"p{i}", "develop_settings": {"Exposure2012": i / 10}}
+                for i in range(5)
+            ],
+            "rebuild_policies": False,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()["results"]
+    assert [result["photo_id"] for result in payload["results"]] == [
+        f"p{i}" for i in range(5)
+    ]
+    assert all(result["status"] == "ok" for result in payload["results"])
+    assert payload["added"] == 5
+
+    assert [call.kwargs["ids"] for call in upsert.call_args_list] == [
+        ["p0", "p1"],
+        ["p2", "p3"],
+        ["p4"],
+    ]
+    assert [
+        [photo_id for photo_id, _rendered, _filepath in call.args[0]]
+        for call in resolver.call_args_list
+    ] == [["p0", "p1"], ["p2", "p3"], ["p4"]]
+
+    stored = training._training_collection.get(
+        ids=[f"p{i}" for i in range(5)], include=["metadatas", "embeddings"]
+    )
+    metadata_by_id = dict(zip(stored["ids"], stored["metadatas"]))
+    embedding_by_id = dict(zip(stored["ids"], stored["embeddings"]))
+    for i in range(5):
+        metadata = metadata_by_id[f"p{i}"]
+        assert json.loads(metadata["develop_settings"])["Exposure2012"] == i / 10
+        assert metadata["source_provenance"] == "raw_preview"
+        assert metadata["verified_raw_training_source"] is True
+        assert metadata["source_embedding_fingerprint"] == f"fingerprint-p{i}"
+        np.testing.assert_allclose(embedding_by_id[f"p{i}"], vectors[f"p{i}"])
+    # The bounded write path must never touch the isolated image index.
+    assert chroma.collection.count() == 0
+
+
+def test_add_batch_skip_refresh_and_force_retrain_readback(catalog, mocker):
+    _stub_source_resolver(
+        mocker, {"verified": [1.0, 0.0], "legacy": [0.0, 1.0], "fresh": [0.5, 0.5]}
+    )
+    training._ensure_initialized()
+    training._training_collection.upsert(
+        ids=["verified", "legacy"],
+        embeddings=[[1.0, 0.0], [0.0, 1.0]],
+        metadatas=[
+            _seeded_metadata("verified", {"Exposure2012": -1.0}),
+            _seeded_metadata("legacy", {"Exposure2012": -2.0}, verified=False),
+        ],
+    )
+    client = app.test_client()
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "force_retrain": False,
+            "examples": [
+                {"photo_id": "verified", "develop_settings": {"Exposure2012": 2.0}},
+                {"photo_id": "legacy", "develop_settings": {"Exposure2012": 3.0}},
+                {"photo_id": "fresh", "develop_settings": {"Exposure2012": 4.0}},
+            ],
+            "rebuild_policies": False,
+        },
+    )
+
+    assert response.status_code == 200
+    results = {
+        result["photo_id"]: result
+        for result in response.get_json()["results"]["results"]
+    }
+    assert results["verified"]["status"] == "ok"
+    assert results["verified"]["warning"] == "Skipped verified: Already trained"
+    assert results["legacy"]["status"] == "ok"
+    assert "warning" not in results["legacy"]
+    assert results["fresh"]["status"] == "ok"
+
+    verified = _stored_training_metadata("verified")
+    assert json.loads(verified["develop_settings"])["Exposure2012"] == -1.0
+    legacy = _stored_training_metadata("legacy")
+    assert json.loads(legacy["develop_settings"])["Exposure2012"] == 3.0
+    assert legacy["verified_raw_training_source"] is True
+    fresh = _stored_training_metadata("fresh")
+    assert json.loads(fresh["develop_settings"])["Exposure2012"] == 4.0
+
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "force_retrain": True,
+            "examples": [
+                {"photo_id": "verified", "develop_settings": {"Exposure2012": 9.0}}
+            ],
+            "rebuild_policies": False,
+        },
+    )
+    assert response.status_code == 200
+    result = response.get_json()["results"]["results"][0]
+    assert result["status"] == "ok" and "warning" not in result
+    verified = _stored_training_metadata("verified")
+    assert json.loads(verified["develop_settings"])["Exposure2012"] == 9.0
+
+
+def test_add_batch_isolates_bad_vector_and_updates_ledger(catalog, mocker):
+    vectors = {"bad": [1.0, 0.0, 0.5], "ok1": [1.0, 0.0], "ok2": [0.0, 1.0]}
+    _stub_source_resolver(mocker, vectors)
+    training._ensure_initialized()
+    collection = training._training_collection
+    collection.upsert(
+        ids=["seed"],
+        embeddings=[[0.5, 0.5]],
+        metadatas=[_seeded_metadata("seed", {"Exposure2012": 0.0})],
+    )
+    run_migrations(catalog)
+    job, _ = operations.create_job(
+        catalog, kind="training", item_ids=["ok1", "bad", "ok2"]
+    )
+    client = app.test_client()
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "job_id": job["job_id"],
+            "examples": [
+                {"photo_id": photo_id, "develop_settings": {"Exposure2012": 1.0}}
+                for photo_id in ("ok1", "bad", "ok2")
+            ],
+            "rebuild_policies": False,
+        },
+    )
+
+    assert response.status_code == 200
+    results = {
+        result["photo_id"]: result
+        for result in response.get_json()["results"]["results"]
+    }
+    assert results["ok1"]["status"] == "ok"
+    assert results["ok2"]["status"] == "ok"
+    assert results["bad"]["status"] == "error"
+    assert "dimension" in results["bad"]["error"].lower()
+
+    assert collection.get(ids=["bad"], include=[])["ids"] == []
+    assert sorted(collection.get(include=[])["ids"]) == ["ok1", "ok2", "seed"]
+
+    items = {
+        item["item_id"]: item
+        for item in operations.get_job(catalog, job["job_id"])["items"]
+    }
+    assert items["ok1"]["state"] == "succeeded"
+    assert items["ok2"]["state"] == "succeeded"
+    assert items["bad"]["state"] == "failed"
+    assert "dimension" in (items["bad"]["error"] or "").lower()
+
+
+@pytest.mark.parametrize("photo_ids", [["w1a", "w1b"], ["w1a", "w1b", "w2a", "w2b"]])
+def test_add_batch_cancel_between_groups_keeps_first_group(catalog, mocker, photo_ids):
+    mocker.patch.object(training, "TRAINING_WRITE_BATCH_SIZE", 2)
+    _stub_source_resolver(
+        mocker, {photo_id: [1.0, 0.0] for photo_id in ("w1a", "w1b", "w2a", "w2b")}
+    )
+    rebuild = mocker.patch("services.policy_runtime.request_rebuild")
+    training._ensure_initialized()
+    collection = training._training_collection
+    run_migrations(catalog)
+    job, _ = operations.create_job(catalog, kind="training", item_ids=photo_ids)
+    original_set_item_states = operations.set_item_states
+
+    def cancel_after_first_success(db_path, job_id, updates):
+        original_set_item_states(db_path, job_id, updates)
+        if any(update.get("state") == "succeeded" for update in updates):
+            operations.request_cancel(db_path, job_id)
+
+    mocker.patch.object(
+        operations, "set_item_states", side_effect=cancel_after_first_success
+    )
+    client = app.test_client()
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "job_id": job["job_id"],
+            "examples": [
+                {"photo_id": photo_id, "develop_settings": {"Exposure2012": 1.0}}
+                for photo_id in photo_ids
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    results = response.get_json()["results"]["results"]
+    assert [result["photo_id"] for result in results] == ["w1a", "w1b"]
+    assert sorted(collection.get(include=[])["ids"]) == ["w1a", "w1b"]
+    rebuild.assert_not_called()
+
+    items = {
+        item["item_id"]: item["state"]
+        for item in operations.get_job(catalog, job["job_id"])["items"]
+    }
+    assert items["w1a"] == "succeeded"
+    assert items["w1b"] == "succeeded"
+    for photo_id in photo_ids[2:]:
+        assert items[photo_id] == "canceled"
+
+
+def test_add_batch_repeated_photo_id_splits_write_windows(catalog, mocker):
+    mocker.patch.object(training, "TRAINING_WRITE_BATCH_SIZE", 2)
+    _stub_source_resolver(mocker, {"dup": [1.0, 0.0]})
+    training._ensure_initialized()
+    upsert = mocker.spy(training._training_collection, "upsert")
+    client = app.test_client()
+    response = client.post(
+        "/training/add-batch",
+        json={
+            "examples": [{"photo_id": "dup", "develop_settings": {}}] * 3,
+            "rebuild_policies": False,
+        },
+    )
+
+    assert response.status_code == 200
+    results = response.get_json()["results"]["results"]
+    assert [result["status"] for result in results] == ["ok", "ok", "ok"]
+    assert "warning" not in results[0]
+    assert results[1]["warning"] == "Skipped dup: Already trained"
+    assert results[2]["warning"] == "Skipped dup: Already trained"
+    assert [call.kwargs["ids"] for call in upsert.call_args_list] == [["dup"]]

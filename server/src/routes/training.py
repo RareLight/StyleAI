@@ -589,9 +589,15 @@ def add_training_batch():
                 return jsonify({"error": "every job item requires a photo_id"}), 400
             if len(item_ids) != len(set(item_ids)):
                 return jsonify({"error": "a job batch cannot repeat a photo_id"}), 400
-            admitted_items = operations.get_job_items(config.DB_PATH, job_id, item_ids)
-            expected_ids = {item["item_id"] for item in admitted_items}
-            unexpected_ids = sorted(set(item_ids) - expected_ids)
+            admitted_ids: set[str] = set()
+            for offset in range(0, len(item_ids), 500):
+                admitted_ids.update(
+                    item["item_id"]
+                    for item in operations.get_job_items(
+                        config.DB_PATH, job_id, item_ids[offset : offset + 500]
+                    )
+                )
+            unexpected_ids = sorted(set(item_ids) - admitted_ids)
             if unexpected_ids:
                 return (
                     jsonify(
@@ -615,6 +621,25 @@ def add_training_batch():
             )
     except InterruptedError:
         return jsonify({"error": "training operation has been canceled"}), 409
+
+
+def _training_upload_windows(examples: list[dict[str, Any]]):
+    """Yield bounded write windows; a repeated photo_id starts a new window.
+
+    Splitting on duplicates preserves the legacy no-job ordering contract:
+    the later occurrence writes or skips against the earlier persisted row.
+    """
+    chunk: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in examples:
+        photo_id = str(item.get("photo_id") or "").strip()
+        if len(chunk) >= training_service.TRAINING_WRITE_BATCH_SIZE or photo_id in seen:
+            yield chunk
+            chunk, seen = [], set()
+        chunk.append(item)
+        seen.add(photo_id)
+    if chunk:
+        yield chunk
 
 
 def _add_training_batch_impl(
@@ -652,230 +677,27 @@ def _add_training_batch_impl(
         return jsonify({"error": "examples must be an array of objects"}), 400
 
     results: list[dict[str, Any]] = []
-    job_items_by_id: dict[str, dict[str, Any]] = {}
-    if job_id:
-        requested_ids = [
-            str(item.get("photo_id") or "").strip()
-            for item in examples
-            if isinstance(item, dict)
-        ]
-        job_items_by_id = {
-            item["item_id"]: item
-            for item in operations.get_job_items(config.DB_PATH, job_id, requested_ids)
-        }
-
-    source_requests: list[tuple[str, bytes, str | None]] = []
-    for item in examples:
-        photo_id = str(item.get("photo_id") or "").strip()
-        if not photo_id or not isinstance(item.get("develop_settings", {}), dict):
-            continue
-        rendered_image_bytes = b""
-        image_bytes_b64 = item.get("image_bytes")
-        if image_bytes_b64:
-            import base64
-
-            try:
-                rendered_image_bytes = base64.b64decode(image_bytes_b64)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to decode base64 image bytes for %s: %s",
-                    photo_id,
-                    exc,
-                )
-        source_requests.append(
-            (photo_id, rendered_image_bytes, item.get("filepath", "").strip() or None)
-        )
-    prepared_sources = _resolve_training_sources_batch(
-        source_requests,
-        cancel_signal=cancel_signal,
-    )
-
-    if job_id:
-        running_updates: dict[str, dict[str, str]] = {}
-        for item in examples:
-            photo_id = str(item.get("photo_id") or "").strip()
-            if not photo_id:
-                continue
-            current_item = job_items_by_id.get(photo_id)
-            if current_item is None:
-                raise LookupError(f"operation item not found: {job_id}/{photo_id}")
-            if current_item["state"] not in operations.TERMINAL_STATES:
-                running_updates[photo_id] = {
-                    "item_id": photo_id,
-                    "state": "running",
-                }
-        if running_updates:
-            operations.set_item_states(
-                config.DB_PATH,
-                job_id,
-                list(running_updates.values()),
-            )
-
-    for item in examples:
+    for chunk in _training_upload_windows(examples):
         if cancel_signal is not None and cancel_signal.is_set():
             break
-        photo_id = str(item.get("photo_id") or "").strip()
-        if not photo_id:
-            results.append(
-                {
-                    "status": "error",
-                    "photo_id": "",
-                    "error": "photo_id is required",
-                }
+        results.extend(
+            _store_training_chunk(
+                chunk,
+                job_id=job_id,
+                cancel_signal=cancel_signal,
+                force_retrain=force_retrain,
             )
-            continue
-        if job_id:
-            current_item = job_items_by_id.get(photo_id)
-            if current_item is None:
-                raise LookupError(f"operation item not found: {job_id}/{photo_id}")
-            if current_item["state"] == "succeeded":
-                results.append(
-                    {
-                        "status": "ok",
-                        "photo_id": photo_id,
-                        "warning": "Already completed in this operation",
-                    }
-                )
-                continue
-            if current_item["state"] in operations.TERMINAL_STATES:
-                results.append(
-                    {
-                        "status": "error",
-                        "photo_id": photo_id,
-                        "error": ("Operation item is already " + current_item["state"]),
-                    }
-                )
-                continue
-
-        develop_settings = item.get("develop_settings", {})
-        if not isinstance(develop_settings, dict):
-            results.append(
-                {
-                    "status": "error",
-                    "photo_id": photo_id,
-                    "error": "develop_settings must be a dict",
-                }
-            )
-            continue
-
-        label = item.get("label")
-        if not label:
-            label = "Uncategorized"
-
-        summary = item.get("summary")
-        filename = item.get("filename")
-
-        focal_length = item.get("focal_length")
-        lens = item.get("lens")
-        capture_time_unix = item.get("capture_time")
-        camera_make = item.get("camera_make")
-        camera_model = item.get("camera_model")
-        camera_profile = item.get("camera_profile")
-        user_keywords = item.get("user_keywords")
-        iso = item.get("iso")
-        aperture = item.get("aperture")
-        shutter_speed = item.get("shutter_speed")
-        rating = int(item.get("rating") or 0)
-        pick_status = int(item.get("pick_status") or 0)
-
-        try:
-            prepared_source = prepared_sources.get(photo_id)
-            if isinstance(prepared_source, ValueError):
-                raise prepared_source
-            if prepared_source is None:
-                raise ValueError(
-                    "NEUTRAL_SOURCE_REQUIRED: an unedited RAW preview could not be extracted"
-                )
-            embedding, source_image_bytes, source_provenance, source_stamp = (
-                prepared_source
-            )
-
-            with operations.admission.acquire({"catalog_write": 1}, priority=8):
-                training_service.add_training_example(
-                    photo_id=photo_id,
-                    develop_settings=develop_settings,
-                    embedding=embedding,
-                    label=label,
-                    filename=filename,
-                    summary=summary,
-                    image_bytes=source_image_bytes,
-                    focal_length=focal_length,
-                    lens=lens,
-                    capture_time_unix=capture_time_unix,
-                    camera_make=camera_make,
-                    camera_model=camera_model,
-                    camera_profile=camera_profile,
-                    user_keywords=user_keywords,
-                    iso=iso,
-                    aperture=aperture,
-                    shutter_speed=shutter_speed,
-                    rating=rating,
-                    pick_status=pick_status,
-                    skip_discovery=True,
-                    force_retrain=force_retrain,
-                    source_provenance=source_provenance,
-                    source_stamp=source_stamp,
-                )
-            results.append({"status": "ok", "photo_id": photo_id})
-        except ValueError as exc:
-            if "Skipped" in str(exc):
-                results.append(
-                    {"status": "ok", "photo_id": photo_id, "warning": str(exc)}
-                )
-            else:
-                logger.error("Batch add failed for photo_id=%s: %s", photo_id, exc)
-                results.append(
-                    {
-                        "status": "error",
-                        "photo_id": photo_id,
-                        "error": str(exc),
-                    }
-                )
-        except Exception as exc:
-            logger.error("Batch add failed for photo_id=%s: %s", photo_id, exc)
-            results.append(
-                {
-                    "status": "error",
-                    "photo_id": photo_id,
-                    "error": str(exc),
-                }
-            )
+        )
 
     success_count = sum(1 for r in results if r["status"] == "ok")
-    if job_id:
-        terminal_updates: dict[str, dict[str, Any]] = {}
-        for result in results:
-            photo_id = str(result.get("photo_id") or "").strip()
-            if not photo_id:
-                continue
-            error = str(result.get("error") or "")
-            if error.startswith("EXIFTOOL_"):
-                terminal_updates[photo_id] = {
-                    "item_id": photo_id,
-                    "state": "preparing",
-                    "error": error,
-                }
-                continue
-            terminal_updates[photo_id] = {
-                "item_id": photo_id,
-                "state": "succeeded" if result["status"] == "ok" else "failed",
-                "error": (
-                    None if result["status"] == "ok" else error or "Training failed"
-                ),
-                "result": {"warning": result.get("warning")},
-            }
-        if terminal_updates:
-            operations.set_item_states(
-                config.DB_PATH,
-                job_id,
-                list(terminal_updates.values()),
-            )
     total_count = training_service.get_training_count()
 
     policy_generation = None
     policy_rebuild = None
     policy_warning = None
-    if data.get("rebuild_policies", True):
+    if data.get("rebuild_policies", True) and not (
+        cancel_signal is not None and cancel_signal.is_set()
+    ):
         try:
             from services import policy_runtime
 
@@ -899,6 +721,236 @@ def _add_training_batch_impl(
             "policy_warning": policy_warning,
         }
     ), 200
+
+
+def _store_training_chunk(
+    items: list[dict[str, Any]],
+    *,
+    job_id: str | None,
+    cancel_signal: operations.JobCancelSignal | None,
+    force_retrain: bool,
+) -> list[dict[str, Any]]:
+    """Resolve, prepare, and persist one bounded training write group."""
+    slots: list[dict[str, Any] | None] = [None] * len(items)
+    job_items_by_id: dict[str, dict[str, Any]] = {}
+    if job_id:
+        # Fresh states for this window only.
+        job_items_by_id = {
+            item["item_id"]: item
+            for item in operations.get_job_items(
+                config.DB_PATH,
+                job_id,
+                [str(item.get("photo_id") or "").strip() for item in items],
+            )
+        }
+
+    terminal_skipped: set[int] = set()
+    pending: list[int] = []
+    source_requests: list[tuple[str, bytes, str | None]] = []
+    for index, item in enumerate(items):
+        photo_id = str(item.get("photo_id") or "").strip()
+        if not photo_id:
+            slots[index] = {
+                "status": "error",
+                "photo_id": "",
+                "error": "photo_id is required",
+            }
+            continue
+        if job_id:
+            current_item = job_items_by_id.get(photo_id)
+            if current_item is None:
+                raise LookupError(f"operation item not found: {job_id}/{photo_id}")
+            if current_item["state"] == "succeeded":
+                terminal_skipped.add(index)
+                slots[index] = {
+                    "status": "ok",
+                    "photo_id": photo_id,
+                    "warning": "Already completed in this operation",
+                }
+                continue
+            if current_item["state"] in operations.TERMINAL_STATES:
+                terminal_skipped.add(index)
+                slots[index] = {
+                    "status": "error",
+                    "photo_id": photo_id,
+                    "error": ("Operation item is already " + current_item["state"]),
+                }
+                continue
+
+        develop_settings = item.get("develop_settings", {})
+        if not isinstance(develop_settings, dict):
+            slots[index] = {
+                "status": "error",
+                "photo_id": photo_id,
+                "error": "develop_settings must be a dict",
+            }
+            continue
+
+        filepath = item.get("filepath")
+        if filepath is not None and not isinstance(filepath, str):
+            slots[index] = {
+                "status": "error",
+                "photo_id": photo_id,
+                "error": "filepath must be a string",
+            }
+            continue
+        filepath = (filepath or "").strip() or None
+
+        rendered_image_bytes = b""
+        image_bytes_b64 = item.get("image_bytes")
+        if image_bytes_b64:
+            import base64
+
+            try:
+                rendered_image_bytes = base64.b64decode(image_bytes_b64)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to decode base64 image bytes for %s: %s",
+                    photo_id,
+                    exc,
+                )
+        pending.append(index)
+        source_requests.append((photo_id, rendered_image_bytes, filepath))
+
+    if job_id:
+        running_updates = [
+            {
+                "item_id": str(items[index].get("photo_id") or "").strip(),
+                "state": "running",
+            }
+            for index in range(len(items))
+            if index not in terminal_skipped
+            and str(items[index].get("photo_id") or "").strip()
+        ]
+        if running_updates:
+            operations.set_item_states(
+                config.DB_PATH,
+                job_id,
+                running_updates,
+            )
+
+    prepared_sources = {}
+    if source_requests:
+        prepared_sources = _resolve_training_sources_batch(
+            source_requests,
+            cancel_signal=cancel_signal,
+        )
+
+    records: list[training_service.TrainingRecord] = []
+    record_indices: list[int] = []
+    for index in pending:
+        item = items[index]
+        photo_id = str(item.get("photo_id") or "").strip()
+        try:
+            prepared_source = prepared_sources.get(photo_id)
+            if isinstance(prepared_source, ValueError):
+                raise prepared_source
+            if prepared_source is None:
+                raise ValueError(
+                    "NEUTRAL_SOURCE_REQUIRED: an unedited RAW preview could not be extracted"
+                )
+            embedding, source_image_bytes, source_provenance, source_stamp = (
+                prepared_source
+            )
+            label = item.get("label") or "Uncategorized"
+            record = training_service.prepare_training_record(
+                photo_id=photo_id,
+                develop_settings=item.get("develop_settings", {}),
+                embedding=embedding,
+                label=label,
+                filename=item.get("filename"),
+                summary=item.get("summary"),
+                image_bytes=source_image_bytes,
+                focal_length=item.get("focal_length"),
+                lens=item.get("lens"),
+                capture_time_unix=item.get("capture_time"),
+                camera_make=item.get("camera_make"),
+                camera_model=item.get("camera_model"),
+                camera_profile=item.get("camera_profile"),
+                user_keywords=item.get("user_keywords"),
+                iso=item.get("iso"),
+                aperture=item.get("aperture"),
+                shutter_speed=item.get("shutter_speed"),
+                rating=int(item.get("rating") or 0),
+                pick_status=int(item.get("pick_status") or 0),
+                source_provenance=source_provenance,
+                source_stamp=source_stamp,
+            )
+            records.append(record)
+            record_indices.append(index)
+            # Reserved success slot; overwritten with the final skipped or
+            # error outcome once the group write completes.
+            slots[index] = {"status": "ok", "photo_id": photo_id}
+        except Exception as exc:
+            logger.error("Batch training example preparation failed", exc_info=True)
+            slots[index] = {
+                "status": "error",
+                "photo_id": photo_id,
+                "error": str(exc),
+            }
+
+    if records:
+        with operations.admission.acquire(
+            {"catalog_write": 1}, priority=8, cancel_event=cancel_signal
+        ):
+            write_errors = training_service.write_training_records(
+                records, force_retrain=force_retrain
+            )
+        for index, record in zip(record_indices, records):
+            outcome = write_errors.get(record.photo_id)
+            if outcome is None:
+                continue
+            if isinstance(outcome, training_service.AlreadyTrained):
+                slots[index] = {
+                    "status": "ok",
+                    "photo_id": record.photo_id,
+                    "warning": str(outcome),
+                }
+            else:
+                slots[index] = {
+                    "status": "error",
+                    "photo_id": record.photo_id,
+                    "error": str(outcome),
+                }
+
+    if job_id:
+        terminal_updates: list[dict[str, Any]] = []
+        for index, slot in enumerate(slots):
+            if slot is None or index in terminal_skipped:
+                # A replayed terminal item keeps its stored state; publishing
+                # it again as failed would corrupt the operation ledger.
+                continue
+            photo_id = str(slot.get("photo_id") or "").strip()
+            if not photo_id:
+                continue
+            error = str(slot.get("error") or "")
+            if error.startswith("EXIFTOOL_"):
+                terminal_updates.append(
+                    {
+                        "item_id": photo_id,
+                        "state": "preparing",
+                        "error": error,
+                    }
+                )
+                continue
+            terminal_updates.append(
+                {
+                    "item_id": photo_id,
+                    "state": "succeeded" if slot["status"] == "ok" else "failed",
+                    "error": (
+                        None if slot["status"] == "ok" else error or "Training failed"
+                    ),
+                    "result": {"warning": slot.get("warning")},
+                }
+            )
+        if terminal_updates:
+            operations.set_item_states(
+                config.DB_PATH,
+                job_id,
+                terminal_updates,
+            )
+
+    return [slot for slot in slots if slot is not None]
 
 
 # ---------------------------------------------------------------------------

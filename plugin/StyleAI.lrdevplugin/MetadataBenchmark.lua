@@ -15,13 +15,6 @@ local function roundMilliseconds(value)
 	return math.floor((tonumber(value) or 0) + 0.5)
 end
 
-local function availableModels()
-	local response = SearchIndexAPI.getModels()
-	return ModelParameterSort.descending(SearchIndexAPI.getModelChoices(response)),
-		ModelParameterSort.descending(SearchIndexAPI.getDraftModelChoices(response)),
-		ModelParameterSort.descending(SearchIndexAPI.getUnavailableSpeculationChoices(response))
-end
-
 local function utf8Characters(value)
 	local characters = {}
 	local index = 1
@@ -88,20 +81,6 @@ local function progressModelTitle(model)
 	if #qualifiers > 0 then
 		title = title .. " [" .. table.concat(qualifiers, "/") .. "]"
 	end
-	if model and model.benchmark_variant == "speculative" then
-		if model.speculation_mode == "automatic_mtp" then
-			title = title .. " [MTP]"
-		else
-			local draft = type(model.draft) == "table" and model.draft or {}
-			local draftName =
-				tostring((draft.details or {}).display_name or draft.model or model.draft_model or "draft")
-			title = title .. " + " .. draftName
-		end
-	elseif model and model.benchmark_variant == "baseline" then
-		title = title .. " [baseline]"
-	elseif model and model.benchmark_variant == "runtime_managed" then
-		title = title .. " [runtime]"
-	end
 	local characters = utf8Characters(title)
 	if #characters <= MAX_PROGRESS_MODEL_CHARS then
 		return title
@@ -152,15 +131,7 @@ local function validateBenchmarkRuntime()
 	return true
 end
 
-local function copyTable(value)
-	local copied = {}
-	for key, item in pairs(value or {}) do
-		copied[key] = item
-	end
-	return copied
-end
-
-local function showDialog(ctx, selectedCount, models, draftModels, unavailableSpeculators)
+local function showDialog(ctx, selectedCount, models)
 	local f = LrView.osFactory()
 	local bind = LrView.bind
 	local props = LrBinding.makePropertyTable(ctx)
@@ -178,53 +149,13 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 	props.submitPhotoContext = false
 	props.useKeywordHierarchy = prefs.useKeywordHierarchy == true
 	props.warmup = true
-	props.compareDraftBaseline = true
-	local draftByKey = {}
-	for _, draft in ipairs(draftModels) do
-		draftByKey[draft.key] = draft
-	end
+	props.includeThumbnails = true
 
 	local modelControls = {}
 	for index, model in ipairs(models) do
 		local key = "benchmarkModel" .. tostring(index)
-		local draftKey = "benchmarkDraft" .. tostring(index)
 		props[key] = model.key == prefs.modelKey
-		props[draftKey] = ""
 		table.insert(modelControls, f:checkbox({ title = model.title, value = bind(key) }))
-		local modelDetails = type(model.details) == "table" and model.details or {}
-		local allowsFullDraft = modelDetails.speculation_kind ~= "mtp_integrated"
-			and modelDetails.speculation_kind ~= "mtp_packaged_unverified"
-		if model.provider == "lmstudio" and #draftModels > 0 and allowsFullDraft then
-			local draftItems = {
-				{ title = LOC("$$$/StyleAI/MetadataBenchmark/NoDraft=No speculative decoding"), value = "" },
-			}
-			for _, draft in ipairs(draftModels) do
-				local draftDetails = type(draft.details) == "table" and draft.details or {}
-				local sameFormat = not modelDetails.format
-					or not draftDetails.format
-					or modelDetails.format == draftDetails.format
-				if
-					draft.provider == "lmstudio"
-					and draft.model ~= model.model
-					and sameFormat
-					and draftDetails.speculation_kind ~= "mtp_sidecar"
-				then
-					table.insert(draftItems, {
-						title = LOC("$$$/StyleAI/MetadataBenchmark/FullDraftChoice=Full draft: ^1", draft.title),
-						value = draft.key,
-					})
-				end
-			end
-			table.insert(
-				modelControls,
-				f:row({
-					spacing = f:control_spacing(),
-					f:spacer({ width = 22 }),
-					f:static_text({ title = LOC("$$$/StyleAI/MetadataBenchmark/DraftModel=Speculation:") }),
-					f:popup_menu({ value = bind(draftKey), items = draftItems, width = 520 }),
-				})
-			)
-		end
 	end
 	if #models > 0 then
 		local anySelected = false
@@ -238,23 +169,15 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 
 	local function updateRequestEstimate()
 		local selectedRunCount = 0
-		local requiredSpeculativeWarmups = 0
 		for index = 1, #models do
 			if props["benchmarkModel" .. tostring(index)] then
-				local draftKey = tostring(props["benchmarkDraft" .. tostring(index)] or "")
-				local selectedDraft = draftByKey[draftKey]
-				if selectedDraft then
-					selectedRunCount = selectedRunCount + (props.compareDraftBaseline and 2 or 1)
-					requiredSpeculativeWarmups = requiredSpeculativeWarmups + 1
-				else
-					selectedRunCount = selectedRunCount + 1
-				end
+				selectedRunCount = selectedRunCount + 1
 			end
 		end
 		local measuredRequests = selectedCount * selectedRunCount
-		local warmupRequests = props.warmup and selectedRunCount or requiredSpeculativeWarmups
+		local warmupRequests = props.warmup and selectedRunCount or 0
 		props.requestEstimate = LOC(
-			"$$$/StyleAI/MetadataBenchmark/RequestEstimate=Measured requests: ^1 photos × ^2 model configurations = ^3. Excluded warm-ups: ^4. Total model calls: ^5.",
+			"$$$/StyleAI/MetadataBenchmark/RequestEstimate=^1 photos × ^2 models = ^3 measured calls. ^4 warm-ups. ^5 calls in total.",
 			tostring(selectedCount),
 			tostring(selectedRunCount),
 			tostring(measuredRequests),
@@ -264,10 +187,8 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 	end
 	for index = 1, #models do
 		props:addObserver("benchmarkModel" .. tostring(index), updateRequestEstimate)
-		props:addObserver("benchmarkDraft" .. tostring(index), updateRequestEstimate)
 	end
 	props:addObserver("warmup", updateRequestEstimate)
-	props:addObserver("compareDraftBaseline", updateRequestEstimate)
 	updateRequestEstimate()
 
 	local modelColumn = { spacing = f:control_spacing(), fill_horizontal = 1 }
@@ -278,126 +199,152 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 	local contents = UIFactory.DialogColumn(f, {
 		bind_to_object = props,
 		width = 720,
-		UIFactory.Notice(f, {
+		UIFactory.HelpText(f, {
 			title = LOC(
-				"$$$/StyleAI/MetadataBenchmark/Notice=Developer benchmark: generated metadata is written only to a local comparison report, never to Lightroom or StyleAI's image index."
+				"$$$/StyleAI/MetadataBenchmark/SelectedCount=StyleAI will save the ^1 selected photos in a new benchmark collection. For comparisons, choose 24–32 varied photos.",
+				tostring(selectedCount)
 			),
+			width = 700,
 		}),
-		UIFactory.SettingsGroup(f, {
-			title = LOC("$$$/StyleAI/MetadataBenchmark/Set=Frozen Benchmark Set"),
-			UIFactory.HelpText(f, {
-				title = LOC(
-					"$$$/StyleAI/MetadataBenchmark/SelectedCount=^1 selected photo(s) will be frozen into a uniquely named StyleAI benchmark collection. A representative set of 24–32 photos is recommended for normal comparisons.",
-					tostring(selectedCount)
-				),
-			}),
-		}),
-		UIFactory.SettingsGroup(f, {
-			title = LOC("$$$/StyleAI/MetadataBenchmark/Models=Local Vision Models"),
-			f:scrolled_view({
-				width = 680,
-				height = math.min(260, math.max(80, #modelControls * 26)),
-				fill_horizontal = 1,
-				f:column(modelColumn),
-			}),
-			f:checkbox({
-				title = LOC(
-					"$$$/StyleAI/MetadataBenchmark/CompareDraftBaseline=Also run a baseline without the selected draft model"
-				),
-				value = bind("compareDraftBaseline"),
-			}),
-			UIFactory.HelpText(f, {
-				title = LOC(
-					"$$$/StyleAI/MetadataBenchmark/DraftHelp=Integrated MTP GGUFs run automatically with ordinary inference.\nOnly complete models appear in the full-draft selector.\nStandalone MTP heads and unverified MLX MTP packages are not drafting models."
-				),
-				width = 650,
-			}),
-			#unavailableSpeculators > 0
-					and UIFactory.HelpText(f, {
+		f:tab_view({
+			fill_horizontal = 1,
+			f:tab_view_item({
+				title = LOC("$$$/StyleAI/MetadataBenchmark/RunTab=Models & Report"),
+				identifier = "benchmark_run",
+				f:column({
+					spacing = f:control_spacing(),
+					UIFactory.SettingsGroup(f, {
+						title = LOC("$$$/StyleAI/MetadataBenchmark/Models=Local Vision Models"),
+						f:scrolled_view({
+							width = 640,
+							height = math.min(205, math.max(80, #modelControls * 26)),
+							fill_horizontal = 1,
+							f:column(modelColumn),
+						}),
+						f:checkbox({
+							title = LOC(
+								"$$$/StyleAI/MetadataBenchmark/Warmup=Run one excluded warm-up photo per model"
+							),
+							value = bind("warmup"),
+						}),
+					}),
+					f:checkbox({
+						title = LOC("$$$/StyleAI/MetadataBenchmark/Thumbnails=Include photo thumbnails in report.html"),
+						value = bind("includeThumbnails"),
+					}),
+					UIFactory.HelpText(f, {
 						title = LOC(
-							"$$$/StyleAI/MetadataBenchmark/HiddenMtp=^1 standalone MTP head(s) are hidden because LM Studio cannot safely expose their exact load-time pairing to StyleAI.",
-							tostring(#unavailableSpeculators)
+							"$$$/StyleAI/MetadataBenchmark/Notice=The local report compares each model’s results by photo. Generated metadata stays out of Lightroom and the image index."
 						),
-						width = 650,
-					})
-				or f:spacer({ height = 0 }),
-			f:checkbox({
-				title = LOC("$$$/StyleAI/MetadataBenchmark/Warmup=Run one excluded warm-up photo per model"),
-				value = bind("warmup"),
+						width = 640,
+					}),
+				}),
 			}),
-			UIFactory.HelpText(f, { title = bind("requestEstimate") }),
+			f:tab_view_item({
+				title = LOC("$$$/StyleAI/Prepare/TabOutput=Metadata Output"),
+				identifier = "benchmark_output",
+				f:column({
+					spacing = f:control_spacing(),
+					UIFactory.SettingsGroup(f, {
+						title = LOC("$$$/StyleAI/AnalyzeAndIndex/MetadataOptions=Generated Fields"),
+						f:row({
+							spacing = f:control_spacing(),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/keywords=Keywords"),
+								value = bind("generateKeywords"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/title=Title"),
+								value = bind("generateTitle"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/caption=Caption"),
+								value = bind("generateCaption"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/alttext=Alt Text"),
+								value = bind("generateAltText"),
+							}),
+						}),
+						UIFactory.FormRow(f, {
+							label = LOC("$$$/StyleAI/PluginInfoDialogSections/language=Language:"),
+							f:popup_menu({
+								value = bind("language"),
+								width = 240,
+								items = (function()
+									local items = {}
+									for _, language in ipairs(Defaults.generateLanguages) do
+										table.insert(items, { title = language, value = language })
+									end
+									return items
+								end)(),
+							}),
+						}),
+						f:checkbox({
+							title = LOC("$$$/StyleAI/UI/EnableHierarchy=Organize generated keywords in a hierarchy"),
+							value = bind("useKeywordHierarchy"),
+							enabled = bind("generateKeywords"),
+						}),
+					}),
+					UIFactory.SettingsGroup(f, {
+						title = LOC(
+							"$$$/StyleAI/AnalyzeAndIndex/ContextOptions=Optional Context Sent to the Local Model"
+						),
+						f:row({
+							spacing = f:control_spacing(),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/gps=GPS"),
+								value = bind("submitGPS"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/keywords=Keywords"),
+								value = bind("submitKeywords"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/PluginInfoDialogSections/folder=Folder name"),
+								value = bind("submitFolderName"),
+							}),
+							f:checkbox({
+								title = LOC("$$$/StyleAI/MetadataBenchmark/PhotoContext=Saved photo instructions"),
+								value = bind("submitPhotoContext"),
+							}),
+						}),
+					}),
+				}),
+			}),
+			f:tab_view_item({
+				title = LOC("$$$/StyleAI/MetadataBenchmark/PromptTab=Prompt & Sampling"),
+				identifier = "benchmark_prompt",
+				f:column({
+					spacing = f:control_spacing(),
+					UIFactory.SettingsGroup(f, {
+						title = LOC("$$$/StyleAI/MetadataBenchmark/Prompt=Exact System Prompt"),
+						f:edit_field({ value = bind("prompt"), multiline = true, height_in_lines = 10, width = 640 }),
+					}),
+					UIFactory.FormRow(f, {
+						label = LOC("$$$/StyleAI/PluginInfoDialogSections/temperature=Temperature:"),
+						f:edit_field({
+							value = bind("temperature"),
+							width_in_digits = 6,
+							precision = 2,
+							min = 0,
+							max = 2,
+						}),
+					}),
+					UIFactory.FormRow(f, {
+						label = LOC("$$$/StyleAI/MetadataBenchmark/MaxTokens=Maximum output tokens:"),
+						f:edit_field({
+							value = bind("maxTokens"),
+							width_in_digits = 6,
+							precision = 0,
+							min = 256,
+							max = 8192,
+						}),
+					}),
+				}),
+			}),
 		}),
-		UIFactory.SettingsGroup(f, {
-			title = LOC("$$$/StyleAI/MetadataBenchmark/Outputs=Fixed Metadata Settings"),
-			f:row({
-				spacing = f:control_spacing(),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/keywords=Keywords"),
-					value = bind("generateKeywords"),
-				}),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/title=Title"),
-					value = bind("generateTitle"),
-				}),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/caption=Caption"),
-					value = bind("generateCaption"),
-				}),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/alttext=Alt Text"),
-					value = bind("generateAltText"),
-				}),
-			}),
-			UIFactory.FormRow(f, {
-				label = LOC("$$$/StyleAI/PluginInfoDialogSections/language=Language:"),
-				f:popup_menu({
-					value = bind("language"),
-					width = 240,
-					items = (function()
-						local items = {}
-						for _, language in ipairs(Defaults.generateLanguages) do
-							table.insert(items, { title = language, value = language })
-						end
-						return items
-					end)(),
-				}),
-			}),
-			UIFactory.FormRow(f, {
-				label = LOC("$$$/StyleAI/PluginInfoDialogSections/temperature=Temperature:"),
-				f:edit_field({ value = bind("temperature"), width_in_digits = 6, precision = 2, min = 0, max = 2 }),
-			}),
-			UIFactory.FormRow(f, {
-				label = LOC("$$$/StyleAI/MetadataBenchmark/MaxTokens=Maximum output tokens:"),
-				f:edit_field({ value = bind("maxTokens"), width_in_digits = 6, precision = 0, min = 256, max = 8192 }),
-			}),
-			f:checkbox({
-				title = LOC("$$$/StyleAI/UI/EnableHierarchy=Organize generated keywords in a hierarchy"),
-				value = bind("useKeywordHierarchy"),
-			}),
-		}),
-		UIFactory.SettingsGroup(f, {
-			title = LOC("$$$/StyleAI/AnalyzeAndIndex/ContextOptions=Optional Context Sent to the Local Model"),
-			f:row({
-				spacing = f:control_spacing(),
-				f:checkbox({ title = LOC("$$$/StyleAI/PluginInfoDialogSections/gps=GPS"), value = bind("submitGPS") }),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/keywords=Keywords"),
-					value = bind("submitKeywords"),
-				}),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/PluginInfoDialogSections/folder=Folder name"),
-					value = bind("submitFolderName"),
-				}),
-				f:checkbox({
-					title = LOC("$$$/StyleAI/MetadataBenchmark/PhotoContext=Saved photo instructions"),
-					value = bind("submitPhotoContext"),
-				}),
-			}),
-		}),
-		UIFactory.SettingsGroup(f, {
-			title = LOC("$$$/StyleAI/MetadataBenchmark/Prompt=Exact System Prompt"),
-			f:edit_field({ value = bind("prompt"), multiline = true, height_in_lines = 10, width = 680 }),
-		}),
+		UIFactory.Notice(f, { title = bind("requestEstimate"), width = 700 }),
 	})
 
 	local result = LrDialogs.presentModalDialog({
@@ -414,53 +361,7 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 	local selectedModels = {}
 	for index, model in ipairs(models) do
 		if props["benchmarkModel" .. tostring(index)] then
-			local selectedDraftKey = tostring(props["benchmarkDraft" .. tostring(index)] or "")
-			local selectedDraft = draftByKey[selectedDraftKey]
-			local modelDetails = type(model.details) == "table" and model.details or {}
-			local automaticMtp = modelDetails.speculation_kind == "mtp_integrated"
-			local runtimeManaged = modelDetails.speculation_kind == "runtime_managed"
-			if runtimeManaged then
-				local runtimeModel = copyTable(model)
-				runtimeModel.base_model_key = model.key
-				runtimeModel.key = model.key .. "::runtime_managed"
-				runtimeModel.benchmark_variant = "runtime_managed"
-				runtimeModel.speculation_mode = "runtime_managed"
-				runtimeModel.title = model.title
-					.. " — "
-					.. LOC("$$$/StyleAI/MetadataBenchmark/RuntimeManaged=Runtime-managed acceleration")
-				table.insert(selectedModels, runtimeModel)
-			elseif automaticMtp then
-				local speculative = copyTable(model)
-				speculative.base_model_key = model.key
-				speculative.key = model.key .. "::automatic_mtp"
-				speculative.benchmark_variant = "speculative"
-				speculative.speculation_mode = "automatic_mtp"
-				speculative.title = model.title
-					.. " — "
-					.. LOC("$$$/StyleAI/MetadataBenchmark/IntegratedMtpShort=Automatic MTP")
-				table.insert(selectedModels, speculative)
-			elseif not selectedDraft or props.compareDraftBaseline then
-				local baseline = copyTable(model)
-				baseline.base_model_key = model.key
-				baseline.key = model.key .. "::baseline"
-				baseline.benchmark_variant = "baseline"
-				baseline.speculation_mode = "baseline"
-				baseline.title = model.title .. " — " .. LOC("$$$/StyleAI/MetadataBenchmark/Baseline=Baseline")
-				table.insert(selectedModels, baseline)
-			end
-			if selectedDraft and not automaticMtp and not runtimeManaged then
-				local speculative = copyTable(model)
-				speculative.base_model_key = model.key
-				speculative.key = model.key .. "::draft::" .. selectedDraft.key
-				speculative.benchmark_variant = "speculative"
-				speculative.speculation_mode = "full_draft"
-				speculative.draft_model = selectedDraft.model
-				speculative.draft = selectedDraft
-				speculative.title = model.title
-					.. " — "
-					.. LOC("$$$/StyleAI/MetadataBenchmark/WithDraft=Draft: ^1", selectedDraft.title)
-				table.insert(selectedModels, speculative)
-			end
+			table.insert(selectedModels, model)
 		end
 	end
 	if #selectedModels == 0 then
@@ -493,9 +394,9 @@ local function showDialog(ctx, selectedCount, models, draftModels, unavailableSp
 		submitKeywords = props.submitKeywords,
 		submitFolderName = props.submitFolderName,
 		submitPhotoContext = props.submitPhotoContext,
-		useKeywordHierarchy = props.useKeywordHierarchy,
+		useKeywordHierarchy = props.generateKeywords and props.useKeywordHierarchy,
 		warmup = props.warmup,
-		compareDraftBaseline = props.compareDraftBaseline,
+		includeThumbnails = props.includeThumbnails,
 	}
 end
 
@@ -661,9 +562,6 @@ local function requestOptions(options, model, operationId)
 		prompt = options.prompt,
 		keyword_categories = options.useKeywordHierarchy and KeywordConfigProvider.getKeywordCategories() or {},
 		operation_id = operationId,
-		benchmark_variant = model.benchmark_variant or "baseline",
-		speculation_mode = model.speculation_mode or "baseline",
-		draft_model = model.draft_model,
 	}
 end
 
@@ -697,23 +595,6 @@ local function warmupFailure(response)
 	return tostring(result.error or "The benchmark configuration failed its warm-up")
 end
 
-local function preflightModels(models)
-	for _, model in ipairs(models) do
-		local ok, result = SearchIndexAPI.preflightMetadataBenchmark(model)
-		if not ok then
-			return false, tostring(result)
-		end
-		if type(result) ~= "table" then
-			return false, "The benchmark preflight returned an invalid response"
-		end
-		model.preflight = result
-		if tostring(result.capability or "unknown") == "unsupported" then
-			return false, tostring(result.message or result.reason or "Unsupported speculative configuration")
-		end
-	end
-	return true
-end
-
 function MetadataBenchmark.run(ctx)
 	local selectedPhotos = PhotoSelector.snapshotSelectedPhotos()
 	if #selectedPhotos == 0 then
@@ -727,18 +608,18 @@ function MetadataBenchmark.run(ctx)
 	if not Util.waitForServerDialog({ suppressProgressDialog = false }) then
 		return
 	end
-	local models, draftModels, unavailableSpeculators = availableModels()
+	local models = ModelParameterSort.descending(SearchIndexAPI.getModelChoices())
 	if #models == 0 then
 		LrDialogs.message(
 			LOC("$$$/StyleAI/MetadataBenchmark/NoModelsTitle=No Models Selected"),
 			LOC(
-				"$$$/StyleAI/MetadataBenchmark/Unavailable=No local vision models are available."
+				"$$$/StyleAI/MetadataBenchmark/Unavailable=No vision models are available from the active provider. Check the provider in Plug-in Manager."
 			),
 			"warning"
 		)
 		return
 	end
-	local options = showDialog(ctx, #selectedPhotos, models, draftModels, unavailableSpeculators)
+	local options = showDialog(ctx, #selectedPhotos, models)
 	if not options then
 		return
 	end
@@ -756,12 +637,7 @@ function MetadataBenchmark.run(ctx)
 	end
 	if #selectedPhotos > RECOMMENDED_MAX_PHOTOS then
 		local measuredRequests = #selectedPhotos * #options.models
-		local warmupRequests = 0
-		for _, model in ipairs(options.models) do
-			if options.warmup or model.speculation_mode == "full_draft" then
-				warmupRequests = warmupRequests + 1
-			end
-		end
+		local warmupRequests = options.warmup and #options.models or 0
 		local confirmation = LrDialogs.confirm(
 			LOC("$$$/StyleAI/MetadataBenchmark/LargeTitle=Large Benchmark Set"),
 			LOC(
@@ -777,19 +653,6 @@ function MetadataBenchmark.run(ctx)
 			return
 		end
 	end
-	local preflightOk, preflightError = preflightModels(options.models)
-	if not preflightOk then
-		LrDialogs.message(
-			LOC("$$$/StyleAI/MetadataBenchmark/PreflightTitle=Benchmark Configuration Unsupported"),
-			LOC(
-				"$$$/StyleAI/MetadataBenchmark/PreflightError=The selected model configuration cannot be benchmarked: ^1",
-				tostring(preflightError)
-			),
-			"critical"
-		)
-		return
-	end
-
 	local catalog = LrApplication.activeCatalog()
 	local startedAt = LrDate.currentTime()
 	runSequence = runSequence + 1
@@ -804,7 +667,7 @@ function MetadataBenchmark.run(ctx)
 	)
 	local backendVersion = SearchIndexAPI.getBackendVersion() or {}
 	local manifest = {
-		schema_version = "styleai_llm_metadata_benchmark_v2",
+		schema_version = "styleai_llm_metadata_benchmark_v3",
 		report_writer_version = Report.IMPLEMENTATION_VERSION,
 		run_id = runId,
 		state = "preparing",
@@ -857,7 +720,7 @@ function MetadataBenchmark.run(ctx)
 				photo_context = options.submitPhotoContext,
 			},
 			warmup = options.warmup,
-			draft_comparison = options.compareDraftBaseline,
+			include_thumbnails = options.includeThumbnails,
 			sampling_overrides = { temperature = options.temperature, max_tokens = options.maxTokens },
 			inherited_sampling_parameters = { "top_k", "top_p", "min_p", "repeat_penalty" },
 			concurrency = 1,
@@ -966,9 +829,9 @@ function MetadataBenchmark.run(ctx)
 			progressState.modelTitle = modelTitle
 			progressState.showPhotoProgress = false
 			local modelOptions = requestOptions(options, model, nil)
-			local preflightError = nil
-			local preflightInference = {}
-			if options.warmup or model.speculation_mode == "full_draft" then
+			local warmupError = nil
+			local warmupInference = {}
+			if options.warmup then
 				progressScope:setCaption(LOC("$$$/StyleAI/MetadataBenchmark/WarmupProgress=^1 (warm-up)", modelTitle))
 				local warmupItem = {
 					photo_id = prepared[1].photo_id .. ":warmup:" .. tostring(modelIndex),
@@ -980,22 +843,19 @@ function MetadataBenchmark.run(ctx)
 				local warmupOk, warmupResponse = SearchIndexAPI.runMetadataBenchmarkBatch({ warmupItem }, modelOptions)
 				if warmupOk then
 					appendResponse(report, warmupResponse, true)
-					preflightError = warmupFailure(warmupResponse)
+					warmupError = warmupFailure(warmupResponse)
 					local warmupResult = type(warmupResponse.items) == "table" and warmupResponse.items[1] or nil
 					if type(warmupResult) == "table" and type(warmupResult.inference) == "table" then
-						preflightInference = warmupResult.inference
+						warmupInference = warmupResult.inference
 					end
 				else
-					preflightError = tostring(warmupResponse)
+					warmupError = tostring(warmupResponse)
 					local appended, appendError = Report.append(report, {
 						photo_id = warmupItem.photo_id,
 						source_photo_id = warmupItem.source_photo_id,
 						filename = warmupItem.filename,
 						provider = model.provider,
 						model = model.model,
-						benchmark_variant = model.benchmark_variant,
-						speculation_mode = model.speculation_mode,
-						draft_model_requested = model.draft_model,
 						status = "failed",
 						warmup = true,
 						error = tostring(warmupResponse),
@@ -1007,8 +867,8 @@ function MetadataBenchmark.run(ctx)
 					end
 				end
 			end
-			if preflightError then
-				local skippedError = "Skipped after benchmark warm-up failure: " .. preflightError
+			if warmupError then
+				local skippedError = "Skipped after benchmark warm-up failure: " .. warmupError
 				local failedUpdates = {}
 				for photoIndex, item in ipairs(prepared) do
 					local appended, appendError = Report.append(report, {
@@ -1017,14 +877,11 @@ function MetadataBenchmark.run(ctx)
 						filename = item.filename,
 						provider = model.provider,
 						model = model.model,
-						benchmark_variant = model.benchmark_variant,
-						speculation_mode = model.speculation_mode,
-						draft_model_requested = model.draft_model,
 						status = "failed",
 						warmup = false,
 						error = skippedError,
 						timing = {},
-						inference = preflightInference,
+						inference = warmupInference,
 					})
 					if not appended then
 						error("Could not append benchmark report: " .. tostring(appendError))
@@ -1062,6 +919,7 @@ function MetadataBenchmark.run(ctx)
 							),
 							model_index = modelIndex,
 							photo_index = photoIndex,
+							include_thumbnail = options.includeThumbnails and not report.thumbnails[item.photo_id],
 						})
 					end
 					local batchOptions = requestOptions(options, model, operationId)
@@ -1077,9 +935,6 @@ function MetadataBenchmark.run(ctx)
 								filename = item.filename,
 								provider = model.provider,
 								model = model.model,
-								benchmark_variant = model.benchmark_variant,
-								speculation_mode = model.speculation_mode,
-								draft_model_requested = model.draft_model,
 								status = "failed",
 								warmup = false,
 								error = tostring(response),
@@ -1113,11 +968,7 @@ function MetadataBenchmark.run(ctx)
 			table.insert(manifest.model_runs, {
 				provider = model.provider,
 				model = model.model,
-				benchmark_variant = model.benchmark_variant,
-				draft_model = model.draft_model,
-				speculation_mode = model.speculation_mode,
-				preflight = model.preflight,
-				preflight_error = preflightError,
+				warmup_error = warmupError,
 				elapsed_ms = roundMilliseconds((LrDate.currentTime() - modelStarted) * 1000),
 			})
 		end
@@ -1154,13 +1005,13 @@ function MetadataBenchmark.run(ctx)
 	end
 	if type(LrShell) == "table" and type(LrShell.revealInShell) == "function" then
 		local revealOk, revealError = LrTasks.pcall(function()
-			LrShell.revealInShell(reportDirectory)
+			LrShell.revealInShell(report.htmlPath)
 		end)
 		if not revealOk then
-			log:error("Could not reveal benchmark report directory: " .. tostring(revealError))
+			log:error("Could not reveal benchmark report: " .. tostring(revealError))
 		end
 	else
-		log:error("Could not reveal benchmark report directory because LrShell.revealInShell is unavailable")
+		log:error("Could not reveal benchmark report because LrShell.revealInShell is unavailable")
 	end
 	if not ok then
 		LrDialogs.message(
@@ -1176,8 +1027,8 @@ function MetadataBenchmark.run(ctx)
 		LrDialogs.message(
 			LOC("$$$/StyleAI/MetadataBenchmark/CompleteTitle=Benchmark Report Ready"),
 			LOC(
-				"$$$/StyleAI/MetadataBenchmark/Complete=The ^1 benchmark report was saved to:\n^2",
-				finalState,
+				"$$$/StyleAI/MetadataBenchmark/Complete=Open report.html to compare performance and review the generated metadata by photo.\n\n^1 · ^2",
+				Report.stateLabel(finalState),
 				reportDirectory
 			),
 			"info"

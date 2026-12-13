@@ -180,6 +180,8 @@ class TestBackupSafety:
         from services import chroma as chroma_service
         from services import training as training_service
 
+        chroma_service.unload_collections()
+        training_service.unload_collections()
         db_path = tmp_path / "styleai.db"
         db_path.mkdir()
         monkeypatch.setattr("config.DB_PATH", str(db_path))
@@ -195,6 +197,10 @@ class TestBackupSafety:
                 embeddings=[[0.1] * training_service.EMBEDDING_DIM],
                 metadatas=[{"photo_id": "before-restore"}],
             )
+            assert os.path.isfile(db_path / "chroma.sqlite3")
+            assert training_service._training_collection.get(include=[])["ids"] == [
+                "before-restore"
+            ]
             archive_path, _ = service_db.build_backup_zip(reason="chroma-reopen")
 
             service_db.restore_backup_archive(archive_path)
@@ -205,7 +211,12 @@ class TestBackupSafety:
                 embeddings=[[0.2] * training_service.EMBEDDING_DIM],
                 metadatas=[{"photo_id": "after-restore"}],
             )
-            assert training_service._training_collection.count() == 2
+            assert set(
+                training_service._training_collection.get(include=[])["ids"]
+            ) == {
+                "before-restore",
+                "after-restore",
+            }
         finally:
             chroma_service.unload_collections()
             training_service.unload_collections()

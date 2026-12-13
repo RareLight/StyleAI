@@ -1,6 +1,6 @@
 # StyleAI Privacy and Data Handling
 
-**Last updated:** August 8, 2026
+**Last updated:** December 12, 2026
 
 StyleAI is local-first. Photos, previews, catalog metadata, embeddings, learned
 editing policies, recommendations, and edit history are processed and stored on
@@ -10,7 +10,8 @@ the same computer as Lightroom Classic.
 
 - The StyleAI service listens only on `127.0.0.1:19819`.
 - Visual analysis and learned editing use local SigLIP2/PyTorch inference.
-- Optional metadata generation connects only to a supported vision runtime running on
+- Optional metadata generation connects only to Ollama, LM Studio, AX Engine,
+  llama.cpp, MLX-VLM, or Unsloth Desktop on
   loopback. StyleAI has no cloud AI provider or API-key support.
 - StyleAI contains no analytics, usage telemetry, or advertising trackers.
 
@@ -31,6 +32,7 @@ folder.
 | Training examples, policies, recommendations, jobs, and edit history | Catalog-local SQLite/artifact files | Until removed or the database is deleted |
 | Temporary previews | Local temporary/cache storage | Bounded to the operation/cache lifecycle |
 | Plug-in and service logs | Local log/catalog folders | Bounded rotation where supported |
+| Local LLM benchmark reports | Catalog-local `styleai.db/evaluation_reports` | Until removed with their report folder or database |
 | Diagnostic image captures | User-selected local folder | Only when Debug and capture are both enabled; bounded retention |
 
 Validated StyleAI backups contain the catalog-local StyleAI database and its
@@ -49,6 +51,12 @@ Training and edit inference may inspect an original RAW/DNG path to extract a
 target-independent embedded preview. StyleAI does not modify the source file.
 Lightroom catalog metadata and Develop settings are changed only through
 visible plug-in workflows.
+
+Running the metadata benchmark saves the model outputs and performance figures
+locally. By default, `report.html` also embeds small JPEG previews stripped of
+EXIF. Anyone with the HTML file can view those images offline. Clear
+**Include photo thumbnails in report.html** when setting up a benchmark to
+omit the previews. The manifest, CSV and JSONL files contain no image bytes.
 
 ## Debugging and user control
 

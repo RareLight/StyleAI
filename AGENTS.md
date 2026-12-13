@@ -17,7 +17,7 @@ Python 3.12+ Flask/Waitress service.
 - Bind REST only to `127.0.0.1:19819`. Do not add remote service URLs, cloud AI
   providers, API keys, telemetry, or network egress for photos or metadata.
 - Generative metadata uses only open-weights models running locally through
-  Ollama, LM Studio, AX Engine, Magnitude, llama.cpp, MLX-VLM, or Unsloth Desktop. Learned editing never depends on an LLM.
+  Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop. Learned editing never depends on an LLM.
 - One active Lightroom catalog owns one adjacent `styleai.db`. Because the path
   is `<catalog directory>/styleai.db`, each catalog must live in its own folder.
   A service process may bind to only that path, and backup database-marker

@@ -205,7 +205,6 @@ class ChatRuntime:
 
     label: str
     port: int
-    prefix: str = ""
     loaded_only: bool = False
     local_owner: str | None = None
     missing_modalities: Literal[
@@ -229,7 +228,6 @@ class ChatRuntime:
 
 
 LOCAL_CHAT_SERVERS = {
-    "magnitude": ChatRuntime("Magnitude", 10100, "/inference"),
     "llamacpp": ChatRuntime("llama.cpp", 8080, missing_modalities="single_props"),
     "mlxvlm": ChatRuntime(
         "MLX-VLM", 8081, loaded_only=True, missing_modalities="preloaded"
@@ -251,7 +249,7 @@ class ExternalVisionProvider(LocalChatProvider):
         self.runtime = LOCAL_CHAT_SERVERS[provider]
         super().__init__(
             self.runtime.label,
-            f"http://127.0.0.1:{self.runtime.port}{self.runtime.prefix}",
+            f"http://127.0.0.1:{self.runtime.port}",
         )
 
     def is_available(self) -> bool:

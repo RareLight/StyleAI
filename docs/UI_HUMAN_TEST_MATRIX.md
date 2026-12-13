@@ -3,6 +3,89 @@
 Use a backed-up disposable Lightroom Classic catalog. Do not confirm deletion,
 pruning, or restore actions against the production catalog.
 
+## Learned editing and release acceptance
+
+Use the exact plug-in and backend build being evaluated on macOS and Windows.
+A ZIP from an older tag does not contain later development work. For the upgrade
+gate, use each platform's complete matching ZIP and follow
+[Install and Upgrade](INSTALL.md#upgrade-an-existing-installation). Record OS,
+Lightroom version, package identity, and test result. Keep the previous plug-in
+bundle and a backup beside (not inside) the disposable catalog folder. RAW
+evidence requires SigLIP2, ExifTool, and RAW/DNG originals; learned edits need no
+LLM. Only the metadata write check needs a local metadata provider.
+
+1. **Prepare a known-good baseline.** In disposable catalog A, import at least
+   12 edited RAW/DNG photos with one rendering profile/HDR state and distinct
+   capture groups (use more than 12 so burst curation cannot leave you short).
+   Keep a few compatible RAWs out of training as Apply My Style controls.
+   Include an edited virtual copy paired with its original in the same
+   selection. Run **Learn From My Edits** and wait for an active style. Expect
+   one saved example per underlying source and a duplicate-source notice; try
+   learning a separate virtual-copy-only source and confirm the usable example
+   and style count. Record the visible style and example counts. This setup is
+   for the test catalog only.
+2. **Cancel a rebuild.** Keep the working style active. Run Learn From My Edits
+   on a fresh batch and cancel its progress after the caption reaches Building
+   editing policies, not while exporting/uploading. Saved examples can remain;
+   apply to one held-out control to verify the previous style works. Then choose
+   Styles & Training > Rebuild Styles and verify successful completion and one
+   usable result. A native fit may finish first; if the run already activated,
+   enlarge the disposable fixture and retry earlier.
+3. **Check independent recipes across batch boundaries.** In Apply My Style,
+   select a long RAW burst plus nearby non-burst controls in mixed Grid order.
+   Run with review on and copies on. Compare matched policy,
+   suggested settings, crop/rotation, and profile/HDR decisions against a few of
+   the same photos reviewed singly from identical starting settings. No
+   incompatible or ambiguous photo should receive a neighbor's recipe. To
+   exercise continuation rather than just the 16-photo cap, include three
+   isolated earlier photos so the first 64-photo upload ends partway through a
+   burst group, and enough later burst members from the same profile/HDR state.
+   Missing time/EXIF, mixed profile/HDR and bracketed controls must not inherit
+   a recipe. Use the Off, Suggest and Auto checks in section 5; cancel the
+   progress once some edits are applied and verify completion counts and
+   untouched photos. Not every 64-photo fixture is eligible; if no boundary is
+   observed, record the continuation check as inconclusive.
+4. **Check identity, receipts, and outcomes.** On copies first, accept one review,
+   cancel another, and verify the accepted copy (not the original) has the edit,
+   appears in the new collection, and can be rated. Confirm the collection is
+   not automatically focused. On a separate disposable original, disable copies,
+   accept one edit, and verify readback and rating attach to that photo. Reopen
+   Apply My Style and check the copies preference is remembered. Exercise
+   **Rate Selected AI Edits** on the actual edited photo with an explicit
+   outcome; merely undoing or changing a slider must not record a preference.
+   To exercise recovery, if you can interrupt a disposable run after a Develop
+   edit is visible but before its history is acknowledged, restart the service
+   and reselect the source original. The old receipt should synchronize before
+   another recipe is requested. If you cannot hit that timing window, mark
+   interruption/replay as untested, not passed. For confirmed receipt replay use
+   the same source original after restarting; verify no second virtual copy or
+   application record for the interrupted edit before starting any new recipe.
+   Stop before accepting a new review. Do not force-quit Lightroom or
+   fault-inject against a real catalog.
+
+   Generation activation while a job is pinned, forced lost-response retry,
+   delayed cancellation, recovery, and retired-artifact protection are covered
+   by disposable backend integration tests. Do not deliberately prune an active
+   Lightroom catalog to repeat them. For optional local diagnosis, the read-only
+   loopback `GET /operations` and `GET /operations/<job_id>?include_items=false`
+   report job state; after first edit response, `details.generation_id` should
+   stay fixed until terminal.
+5. **Check catalog isolation and ZIP upgrade.** Create disposable catalog B in
+   a different folder. Switch A to B and check Plug-in Manager reports B's own
+   adjacent `styleai.db` and does not expose A's styles or data. Switch B back
+   to A, confirm A data reappears, and repeat after upgrade; use Data & Recovery
+   > Export Backup before upgrading. In A, run
+   **Prepare Photos** with a local provider on a few disposable photos and
+   verify only requested metadata fields are written and Lightroom remains
+   responsive. Install the complete ZIP as documented and reopen both test
+   catalogs; verify attachment, preserved styles/history, and one editing run.
+   For optional restore testing, restore only the matching backup into the
+   disposable catalog, and never confirm a restore or prune in a production
+   catalog.
+
+Keep exact burst target reuse and Style Refinement promotion disabled for this
+acceptance pass. Those have separate held-out and Lightroom decision gates.
+
 ## 1. Release navigation and Settings & Status
 
 1. Install/reload the plugin and open **File > Plug-in Extras** from both the
@@ -129,7 +212,8 @@ pruning, or restore actions against the production catalog.
     profile/HDR, virtual copy, application receipt, Develop readback,
     progress/error accounting, and source order. Cancel during an in-flight
     batch and verify already applied handoffs finish while new work stops.
-12. With Developer Options enabled, enable
+12. **Optional separate approved evaluation, not this acceptance pass:** With
+    Developer Options enabled, enable
     `STYLEAI_EDIT_BURST_EXACT_REUSE=1` and compare its output with independent
     inference. Confirm white balance, geometry, profile/HDR, and sparse
     families remain photo-specific; test cached/uncached RAW previews, missing

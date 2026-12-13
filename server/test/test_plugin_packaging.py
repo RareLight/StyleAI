@@ -2,12 +2,13 @@ import json
 import os
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -724,17 +725,21 @@ def test_local_release_builder_validates_options_before_building():
 
 @pytest.mark.skipif(os.name == "nt", reason="macOS builder uses POSIX tools")
 @pytest.mark.parametrize(
-    ("missing", "identity", "notary_profile"),
+    ("missing", "identity", "notary_profile", "version"),
     [
-        ("lua", "", ""),
-        ("luac", "", ""),
-        (None, "", ""),
-        (None, "Apple Development: Local Test", ""),
-        (None, "", "test-notary-profile"),
+        ("lua", "", "", "-preview"),
+        ("luac", "", "", "-preview"),
+        (None, "", "", "-preview"),
+        (None, "Apple Development: Local Test", "", "-preview"),
+        (None, "", "test-notary-profile", "-preview"),
+        (None, "", "", "local-signed"),
+        (None, "Apple Development: Local Test", "", "local-signed"),
+        (None, "", "test-notary-profile", "local-signed"),
+        (None, "Apple Development: Local Test", "test-notary-profile", "local-signed"),
     ],
 )
 def test_release_builder_preflight_and_label_forwarding(
-    tmp_path, missing, identity, notary_profile
+    tmp_path, missing, identity, notary_profile, version
 ):
     # No real uv sync, freezer, or listener. Use the real final argument parser.
     bin_dir = tmp_path / "bin"
@@ -751,9 +756,20 @@ touch "$UV_CALLED"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --distpath)
-            test "$STYLEAI_MACOS_CODESIGN_IDENTITY" = "$EXPECTED_LOCAL_SIGNING"
-            mkdir -p "$2/styleai-server"
-            touch "$2/styleai-server/styleai-server"
+            distpath="$2"
+            shift 2
+            test "$1" = "--workpath"
+            shift 2
+            test "${STYLEAI_MACOS_CODESIGN_IDENTITY:-}" = "$EXPECTED_LOCAL_SIGNING"
+            if [ "$EXPECTED_LOCAL_MODE" = "1" ]; then
+                test "$#" -eq 2
+                test "$1" = "--"
+                test "$2" = "--local-sign"
+            else
+                test "$#" -eq 0
+            fi
+            mkdir -p "$distpath/styleai-server"
+            touch "$distpath/styleai-server/styleai-server"
             exit
             ;;
         scripts/package_release.py) exec "$PYTHON" "$@" ;;
@@ -766,24 +782,30 @@ done
         (bin_dir / name).chmod(0o755)
     marker = tmp_path / "uv-called"
     output = tmp_path / "release output"
+    environment = {
+        **os.environ,
+        "PATH": str(bin_dir),
+        "UV_CALLED": str(marker),
+        "PYTHON": sys.executable,
+        "EXPECTED_LOCAL_SIGNING": identity,
+        "EXPECTED_LOCAL_MODE": "1" if version == "local-signed" else "0",
+    }
+    environment.pop("STYLEAI_MACOS_CODESIGN_IDENTITY", None)
+    environment.pop("STYLEAI_MACOS_NOTARY_PROFILE", None)
+    if identity:
+        environment["STYLEAI_MACOS_CODESIGN_IDENTITY"] = identity
+    if notary_profile:
+        environment["STYLEAI_MACOS_NOTARY_PROFILE"] = notary_profile
     result = subprocess.run(
         [
             "/bin/bash",
             str(REPOSITORY_ROOT / "scripts/build-local-release.sh"),
             "--version",
-            "-preview",
+            version,
             "--output",
             str(output),
         ],
-        env={
-            **os.environ,
-            "PATH": str(bin_dir),
-            "UV_CALLED": str(marker),
-            "PYTHON": sys.executable,
-            "STYLEAI_MACOS_CODESIGN_IDENTITY": identity,
-            "STYLEAI_MACOS_NOTARY_PROFILE": notary_profile,
-            "EXPECTED_LOCAL_SIGNING": identity,
-        },
+        env=environment,
         capture_output=True,
         text=True,
     )
@@ -791,10 +813,166 @@ done
         assert result.returncode != 0
         assert f"{missing} is required" in result.stderr
         assert not marker.exists()
+    elif version == "local-signed" and (identity or notary_profile):
+        assert result.returncode == 2
+        assert "local-signed selects Apple Development automatically" in result.stderr
+        assert (
+            "unset STYLEAI_MACOS_CODESIGN_IDENTITY and STYLEAI_MACOS_NOTARY_PROFILE"
+            in result.stderr
+        )
+        assert not marker.exists()
     elif notary_profile:
         assert result.returncode != 0
         assert "Developer ID Application" in result.stderr
         assert not marker.exists()
     else:
         assert result.returncode == 0, result.stderr
-        assert (output / "StyleAI-macos-arm64--preview.zip.sha256").is_file()
+        assert (output / f"StyleAI-macos-arm64-{version}.zip").is_file()
+        assert (output / f"StyleAI-macos-arm64-{version}.zip.sha256").is_file()
+
+
+def _run_signing_spec(monkeypatch, *, argv=(), identity=None, security_run=None):
+    installer = ModuleType("PyInstaller")
+    installer.__path__ = []
+    utils = ModuleType("PyInstaller.utils")
+    utils.__path__ = []
+    hooks = ModuleType("PyInstaller.utils.hooks")
+    hooks.collect_data_files = lambda _name: []
+    hooks.copy_metadata = lambda _name: []
+    monkeypatch.setitem(sys.modules, "PyInstaller", installer)
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils", utils)
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils.hooks", hooks)
+    monkeypatch.setattr(sys, "argv", ["styleai_server.spec", *argv])
+    if identity is None:
+        monkeypatch.delenv("STYLEAI_MACOS_CODESIGN_IDENTITY", raising=False)
+    else:
+        monkeypatch.setenv("STYLEAI_MACOS_CODESIGN_IDENTITY", identity)
+
+    def unexpected_security(*_args, **_kwargs):
+        pytest.fail("default or explicit signing must not query Keychain")
+
+    monkeypatch.setattr(subprocess, "run", security_run or unexpected_security)
+    analysis = SimpleNamespace(
+        pure=[], zipped_data=[], scripts=[], binaries=[], datas=[]
+    )
+    exe_kwargs = []
+
+    def exe(*_args, **kwargs):
+        exe_kwargs.append(kwargs)
+        return object()
+
+    runpy.run_path(
+        str(REPOSITORY_ROOT / "styleai_server.spec"),
+        init_globals={
+            "Analysis": lambda *_args, **_kwargs: analysis,
+            "PYZ": lambda *_args, **_kwargs: object(),
+            "EXE": exe,
+            "COLLECT": lambda *_args, **_kwargs: object(),
+        },
+    )
+    return exe_kwargs
+
+
+def _assert_keychain_query(command, kwargs):
+    assert command == [
+        "/usr/bin/security",
+        "find-identity",
+        "-v",
+        "-p",
+        "codesigning",
+    ]
+    assert kwargs == {"capture_output": True, "text": True, "check": True}
+
+
+def test_local_sign_spec_selects_only_valid_apple_development(monkeypatch, capsys):
+    development_hash = "a" * 20 + "B" * 20
+    distribution_hash = "B" * 40
+    revoked_hash = "C" * 40
+
+    def security(command, **kwargs):
+        _assert_keychain_query(command, kwargs)
+        assert "STYLEAI_MACOS_CODESIGN_IDENTITY" not in os.environ
+        return SimpleNamespace(
+            stdout=(
+                f'  1) {development_hash} "Apple Development: Local Tester (TEAM123)"\n'
+                f'  2) {distribution_hash} "Developer ID Application: Local Tester (TEAM123)"\n'
+                f'  3) {revoked_hash} "Apple Development: Revoked (TEAM123)" (CSSMERR_TP_CERT_REVOKED)\n'
+                "     1 valid identities found\n"
+            )
+        )
+
+    exe_kwargs = _run_signing_spec(
+        monkeypatch, argv=("--local-sign",), security_run=security
+    )
+    assert len(exe_kwargs) == 1
+    assert exe_kwargs[0]["codesign_identity"] == development_hash
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
+@pytest.mark.parametrize("case", ["none", "ineligible", "multiple"])
+def test_local_sign_spec_rejects_missing_or_ambiguous_identity(
+    monkeypatch, capsys, case
+):
+    first_hash = "D" * 40
+    second_hash = "E" * 40
+    if case == "none":
+        output = "     0 valid identities found\n"
+    elif case == "ineligible":
+        output = (
+            f'  1) {first_hash} "Developer ID Application: Example (TEAM123)"\n'
+            f'  2) {second_hash} "Apple Development: Revoked (TEAM123)" (CSSMERR_TP_CERT_REVOKED)\n'
+        )
+    else:
+        output = (
+            f'  1) {first_hash} "Apple Development: One (TEAM123)"\n'
+            f'  2) {second_hash} "Apple Development: Two (TEAM123)"\n'
+        )
+
+    def security(command, **kwargs):
+        _assert_keychain_query(command, kwargs)
+        return SimpleNamespace(stdout=output)
+
+    with pytest.raises(SystemExit) as caught:
+        _run_signing_spec(monkeypatch, argv=("--local-sign",), security_run=security)
+    message = str(caught.value)
+    if case == "multiple":
+        assert message == (
+            "Multiple valid Apple Development signing identities found. "
+            "Use another build label and select one explicitly."
+        )
+    else:
+        assert message == (
+            "No valid Apple Development signing identity found in macOS Keychain. "
+            "Create one in Xcode and retry."
+        )
+    captured = capsys.readouterr()
+    assert first_hash not in message + captured.out + captured.err
+    assert second_hash not in message + captured.out + captured.err
+
+
+@pytest.mark.parametrize("failure", ["os_error", "nonzero"])
+def test_local_sign_spec_reports_keychain_failure(monkeypatch, capsys, failure):
+    fake_hash = "F" * 40
+
+    def security(command, **kwargs):
+        _assert_keychain_query(command, kwargs)
+        if failure == "os_error":
+            raise OSError(fake_hash)
+        raise subprocess.CalledProcessError(1, command, output=fake_hash)
+
+    with pytest.raises(SystemExit) as caught:
+        _run_signing_spec(monkeypatch, argv=("--local-sign",), security_run=security)
+    assert (
+        str(caught.value)
+        == "Could not read code-signing identities from macOS Keychain."
+    )
+    captured = capsys.readouterr()
+    assert fake_hash not in str(caught.value) + captured.out + captured.err
+
+
+@pytest.mark.parametrize("identity", [None, "", "Explicit Developer ID"])
+def test_spec_default_and_explicit_signing_do_not_query_keychain(monkeypatch, identity):
+    exe_kwargs = _run_signing_spec(monkeypatch, identity=identity)
+    assert len(exe_kwargs) == 1
+    assert exe_kwargs[0]["codesign_identity"] == (identity or None)

@@ -7,6 +7,7 @@ examples, so a sparse camera or profile never creates a separate style.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Iterable, Self
 
@@ -102,6 +103,7 @@ class HierarchicalPolicyRegressor:
         *,
         categories: list[dict[str, str]],
         sample_weight: np.ndarray | None = None,
+        check_canceled: Callable[[], None] | None = None,
     ) -> Self:
         source, target, weights = _validated_training_arrays(
             source_features,
@@ -114,13 +116,19 @@ class HierarchicalPolicyRegressor:
             raise ValueError("every categories item must be a mapping")
 
         self.base_model_: WeightedMultiOutputEstimator = self.base_factory()
+        if check_canceled is not None:
+            check_canceled()
         self.base_model_.fit(source, target, sample_weight=weights)
+        if check_canceled is not None:
+            check_canceled()
         calibrated_predictions = self.base_model_.predict(source)
         self.offsets_: dict[
             tuple[tuple[str, ...], tuple[str, ...]], CalibrationOffset
         ] = {}
 
         for level in self.levels:
+            if check_canceled is not None:
+                check_canceled()
             grouped_indices: dict[tuple[str, ...], list[int]] = {}
             for index, category_values in enumerate(categories):
                 key = _category_key(category_values, level)
@@ -129,6 +137,8 @@ class HierarchicalPolicyRegressor:
 
             residuals = target - calibrated_predictions
             for key, indices_list in grouped_indices.items():
+                if check_canceled is not None:
+                    check_canceled()
                 indices = np.asarray(indices_list, dtype=np.int64)
                 group_weights = weights[indices]
                 effective_count = _effective_sample_count(group_weights)

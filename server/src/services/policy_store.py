@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import batched
 import json
 import os
 import sqlite3
@@ -11,6 +13,9 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from core.migrations import run_migrations
+
+
+PUBLICATION_BATCH_SIZE = 256
 
 
 V2_TABLES = (
@@ -75,10 +80,16 @@ def publish_generation(
 ):
     """Publish shared example evidence and switch the active model as one commit."""
     with _immediate_transaction(connection):
-        upsert_policy_examples(connection, examples)
+        check_canceled()
+        upsert_policy_examples(connection, examples, check_canceled=check_canceled)
+        check_canceled()
         replace_policy_memberships(
-            connection, generation_id=generation_id, memberships=memberships
+            connection,
+            generation_id=generation_id,
+            memberships=memberships,
+            check_canceled=check_canceled,
         )
+        check_canceled()
         replace_validation_results(
             connection, generation_id=generation_id, results=results
         )
@@ -285,14 +296,26 @@ def prune_inactive_generations(
     return delete_ids
 
 
+def _executemany_bounded(connection, statement, rows, check_canceled):
+    if check_canceled is not None:
+        check_canceled()
+    for batch in batched(rows, PUBLICATION_BATCH_SIZE):
+        if check_canceled is not None:
+            check_canceled()
+        connection.executemany(statement, batch)
+
+
 def upsert_policy_examples(
     connection: sqlite3.Connection,
-    examples: list[dict[str, Any]],
+    examples: Iterable[dict[str, Any]],
+    *,
+    check_canceled: Callable[[], None] | None = None,
 ) -> None:
     """Atomically store versioned source/target rows used by policy fitting."""
     now = _utc_now()
     with _immediate_transaction(connection):
-        connection.executemany(
+        _executemany_bounded(
+            connection,
             """
             INSERT INTO policy_v2_examples (
                 photo_id, source_provenance, feature_schema_version,
@@ -313,7 +336,7 @@ def upsert_policy_examples(
                 metadata_json = excluded.metadata_json,
                 updated_at = excluded.updated_at
             """,
-            [
+            (
                 (
                     str(item["photo_id"]),
                     str(item["source_provenance"]),
@@ -329,7 +352,8 @@ def upsert_policy_examples(
                     now,
                 )
                 for item in examples
-            ],
+            ),
+            check_canceled,
         )
 
 
@@ -337,7 +361,8 @@ def replace_policy_memberships(
     connection: sqlite3.Connection,
     *,
     generation_id: str,
-    memberships: list[dict[str, Any]],
+    memberships: Iterable[dict[str, Any]],
+    check_canceled: Callable[[], None] | None = None,
 ) -> None:
     """Atomically replace soft assignments for a generation."""
     with _immediate_transaction(connection):
@@ -345,14 +370,15 @@ def replace_policy_memberships(
             "DELETE FROM policy_v2_memberships WHERE generation_id = ?",
             (generation_id,),
         )
-        connection.executemany(
+        _executemany_bounded(
+            connection,
             """
             INSERT INTO policy_v2_memberships (
                 generation_id, policy_id, photo_id, responsibility,
                 outlier_score, assignment_entropy
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
-            [
+            (
                 (
                     generation_id,
                     str(item["policy_id"]),
@@ -370,7 +396,8 @@ def replace_policy_memberships(
                     ),
                 )
                 for item in memberships
-            ],
+            ),
+            check_canceled,
         )
 
 

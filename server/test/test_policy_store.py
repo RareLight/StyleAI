@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from pathlib import Path
 
@@ -23,6 +24,131 @@ def _add_model(connection, generation_id, policy_id="policy-1"):
         estimator_type="hierarchical_reduced_rank_ridge",
         artifact_name=f"{generation_id}/{policy_id}.json",
         effective_sample_count=24.5,
+    )
+
+
+def test_publication_streams_bounded_batches_and_rolls_back_partial_write(
+    store, monkeypatch
+):
+    monkeypatch.setattr(policy_store, "PUBLICATION_BATCH_SIZE", 2)
+
+    class RecordingConnection:
+        def __init__(self, connection):
+            self.connection = connection
+            self.batches = {"examples": [], "memberships": []}
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def executemany(self, statement, rows):
+            if "INSERT INTO policy_v2_examples" in statement:
+                self.batches["examples"].append(len(rows))
+            elif "INSERT INTO policy_v2_memberships" in statement:
+                self.batches["memberships"].append(len(rows))
+            return self.connection.executemany(statement, rows)
+
+    def create_generation(generation_id):
+        policy_store.create_generation(
+            store,
+            generation_id=generation_id,
+            algorithm_version="v2",
+            feature_schema_version="f1",
+            target_schema_version="t1",
+        )
+        _add_model(store, generation_id)
+
+    examples = [
+        {
+            "photo_id": f"photo-{index}",
+            "source_provenance": "raw_preview",
+            "feature_schema_version": "f1",
+            "source_features": [index + 0.125, -0.375],
+            "feature_mask": [True, False],
+            "target_schema_version": "t1",
+            "target_values": {"exposure": index + 0.75},
+            "burst_group_id": f"burst-{index}",
+            "sample_weight": 0.25,
+            "metadata": {"rating": index, "name": f"p{index}"},
+        }
+        for index in range(5)
+    ]
+    memberships = [
+        {
+            "policy_id": "policy-1",
+            "photo_id": item["photo_id"],
+            "responsibility": 0.8,
+            "assignment_entropy": 0.2,
+        }
+        for item in examples
+    ]
+    create_generation("active")
+    proxy = RecordingConnection(store)
+    policy_store.publish_generation(
+        proxy,
+        "active",
+        (item for item in examples),
+        (item for item in memberships),
+        [],
+        lambda: None,
+    )
+    assert proxy.batches == {"examples": [2, 2, 1], "memberships": [2, 2, 1]}
+    assert policy_store.get_active_generation(store)["generation_id"] == "active"
+    stored = store.execute(
+        "SELECT photo_id, source_features_json, feature_mask_json, target_values_json, "
+        "metadata_json, sample_weight FROM policy_v2_examples ORDER BY photo_id"
+    ).fetchall()
+    for row, expected in zip(stored, examples, strict=True):
+        assert row["photo_id"] == expected["photo_id"]
+        assert json.loads(row["source_features_json"]) == expected["source_features"]
+        assert json.loads(row["feature_mask_json"]) == expected["feature_mask"]
+        assert json.loads(row["target_values_json"]) == expected["target_values"]
+        assert json.loads(row["metadata_json"]) == expected["metadata"]
+        assert row["sample_weight"] == expected["sample_weight"]
+    stored_memberships = store.execute(
+        "SELECT photo_id, responsibility, assignment_entropy FROM "
+        "policy_v2_memberships WHERE generation_id = ? ORDER BY photo_id",
+        ("active",),
+    ).fetchall()
+    assert [tuple(row) for row in stored_memberships] == [
+        (item["photo_id"], item["responsibility"], item["assignment_entropy"])
+        for item in memberships
+    ]
+
+    create_generation("candidate")
+    before = [
+        tuple(row)
+        for row in store.execute("SELECT * FROM policy_v2_examples ORDER BY photo_id")
+    ]
+    candidate_examples = [dict(item) for item in examples]
+    candidate_examples[0]["target_values"] = {"exposure": 99.0}
+    candidate_examples[1]["photo_id"] = "new-photo"
+    candidate_proxy = RecordingConnection(store)
+
+    def cancel_after_first_batch():
+        if candidate_proxy.batches["examples"]:
+            raise InterruptedError("canceled")
+
+    with pytest.raises(InterruptedError, match="canceled"):
+        policy_store.publish_generation(
+            candidate_proxy,
+            "candidate",
+            (item for item in candidate_examples),
+            (item for item in memberships),
+            [],
+            cancel_after_first_batch,
+        )
+    assert candidate_proxy.batches == {"examples": [2], "memberships": []}
+    assert [
+        tuple(row)
+        for row in store.execute("SELECT * FROM policy_v2_examples ORDER BY photo_id")
+    ] == before
+    assert policy_store.get_active_generation(store)["generation_id"] == "active"
+    assert (
+        store.execute(
+            "SELECT COUNT(*) FROM policy_v2_memberships WHERE generation_id = ?",
+            ("candidate",),
+        ).fetchone()[0]
+        == 0
     )
 
 

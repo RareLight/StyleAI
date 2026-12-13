@@ -3,28 +3,54 @@
 import base64
 import io
 import json
+from pathlib import Path
+import shutil
+import subprocess
 
 from PIL import Image
 import pytest
 from requests import Response
 
 from providers.local_chat import ExternalVisionProvider
-from services.metadata import AnalysisService
+from services.metadata import AnalysisService, METADATA_PROVIDER_LABELS
 
 
 VISION = {"input_modalities": ["text", "image"], "output_modalities": ["text"]}
 TEXT = {"input_modalities": ["text"], "output_modalities": ["text"]}
 
 
+@pytest.mark.skipif(not shutil.which("lua"), reason="lua interpreter unavailable")
+def test_lightroom_provider_defaults_and_stale_preferences():
+    plugin = Path(__file__).resolve().parents[2] / "plugin" / "StyleAI.lrdevplugin"
+    script = r"""
+function LOC(s) return s:match("=(.*)") end
+local prefs = {metadataProviderItems = {{value = "removed"}}}
+function import() return {prefsForPlugin = function() return prefs end} end
+local settings = require("SettingsManager")
+settings.initializeDefaults()
+assert(prefs.activeMetadataProvider == "ollama")
+for _, item in ipairs(Defaults.metadataProviderItems) do
+    print(item.value)
+    prefs.activeMetadataProvider = nil
+    prefs.modelKey = item.value .. "::vision"
+    settings.initializeDefaults()
+    assert(prefs.activeMetadataProvider == item.value)
+end
+prefs.activeMetadataProvider = "removed"
+prefs.modelKey = "removed::vision"
+settings.initializeDefaults()
+assert(prefs.activeMetadataProvider == "disabled")
+prefs.activeMetadataProvider = nil
+settings.initializeDefaults()
+assert(prefs.activeMetadataProvider == "disabled")
+"""
+    values = subprocess.check_output(["lua", "-e", script], cwd=plugin, text=True)
+    assert set(values.splitlines()) == set(METADATA_PROVIDER_LABELS)
+
+
 @pytest.mark.parametrize(
     "provider_id,base_url,selected,excluded",
     [
-        (
-            "magnitude",
-            "http://127.0.0.1:10100/inference/v1",
-            {"architecture": VISION},
-            {"architecture": TEXT},
-        ),
         (
             "llamacpp",
             "http://127.0.0.1:8080/v1",

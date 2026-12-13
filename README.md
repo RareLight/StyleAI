@@ -13,7 +13,7 @@ StyleAI learns how a photographer edits, applies those decisions to new RAW or
 DNG photos, builds a local visual index, and can generate Lightroom metadata.
 Photo analysis, learned editing, and catalog storage run on the user's machine.
 Optional text generation uses an open-weights vision-language model running
-locally through Ollama, LM Studio, AX Engine, Magnitude, llama.cpp, MLX-VLM, or Unsloth Desktop.
+locally through Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop.
 
 StyleAI does not support cloud AI providers or remote backend servers. The
 service listens only on `127.0.0.1:19819`, and each Lightroom catalog owns one
@@ -61,7 +61,7 @@ see the Developer Guide for prerequisites and release options.
 - **Vision:** SigLIP2 through OpenCLIP/PyTorch.
 - **Storage:** isolated Chroma visual/training collections plus transactional
   SQLite policy, recommendation, operation, and edit-history state.
-- **Local metadata:** Ollama, LM Studio, AX Engine, Magnitude, llama.cpp, MLX-VLM, or Unsloth Desktop.
+- **Local metadata:** Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop.
 
 See [Architecture](https://github.com/RareLight/StyleAI/wiki/Architecture),
 [Privacy](https://github.com/RareLight/StyleAI/blob/main/PRIVACY.md), and the

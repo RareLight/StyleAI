@@ -92,7 +92,11 @@ activation, and recovery contracts completed here.
 - [x] Reuse a fully compatible canonical source embedding before recomputing.
 - [x] Batch remaining neutral-source decode and SigLIP2 inference according to
   the pressure-aware GPU batch recommendation.
-- [ ] Batch Chroma upserts without unbounded in-memory accumulation.
+- [x] Batch Chroma upserts without unbounded in-memory accumulation.
+  `/training/add-batch` now writes bounded groups of at most
+  `TRAINING_WRITE_BATCH_SIZE` records per catalog_write window with single-row
+  failure isolation. Existing examples and policies do not need to be rebuilt
+  or resubmitted.
 - [x] Remove histogram-signature, histogram-distance, and dominant-color
   training code, metadata fields, tests, and documentation references.
 - [x] Retain only source exposure metrics that are consumed by production
@@ -129,25 +133,26 @@ activation, and recovery contracts completed here.
   generation and reject incompatible changes safely.
 - [x] Retain pinned retired artifacts while a nonterminal job references them.
 - [x] Release/prune artifacts only after all referencing jobs are terminal.
-- [ ] Add concurrent activation, lost-response retry, cancellation, recovery,
+- [x] Add concurrent activation, lost-response retry, cancellation, recovery,
   and prune tests.
 
 ## 9. Make burst coherence operation-wide and computationally useful
 
 - [x] Add a lightweight EXIF/evidence prepass so temporal neighbors are packed
   together independent of Lightroom view order.
-- [ ] Preserve bounded memory with deterministic windows and boundary overlap;
+- [x] Preserve bounded memory with deterministic windows and boundary overlap;
   do not build a catalog-wide similarity matrix.
-- [ ] Carry boundary state across request batches so bursts longer than the HTTP
-  batch size remain one operation-scoped group where safe.
-- [ ] Vectorize independent policy inference by hard partition while preserving
+- [x] Carry boundary state across request batches so compatible burst members
+  can continue a capped operation-scoped group where safe.
+- [x] Vectorize independent policy inference by hard partition while preserving
   each member's own source features, selectors, calibrators, local correction,
   inference record, and Lightroom review.
 - [x] Keep exact target reuse off by default until held-out and Lightroom human
   gates in the burst-coherence checklist pass.
 - [x] Report actual avoided model work rather than counting classification alone.
-  Current production diagnostics correctly report zero avoided policy
-  predictions; source embedding inference is the batched savings today.
+  Current production diagnostics report zero avoided policy predictions. Source
+  embeddings and the continuous calibrator calls are batched; each photo retains
+  its own prediction.
 
 ## 10. Bound and cancel model rebuild work
 
@@ -155,11 +160,142 @@ activation, and recovery contracts completed here.
   Python representations where possible.
 - [x] Store normalized embedding arrays as float32 unless a measured numerical
   requirement needs float64 for a specific fit.
-- [ ] Add cancellation checks between pages, partitions, discovery iterations,
+- [x] Add cancellation checks between pages, partitions, discovery iterations,
   cross-validation folds, candidate fits, persistence, and activation.
 - [x] Keep the prior active generation untouched after cancellation or failure.
-- [ ] Extend pressure-aware limits to rebuild staging and final-fit memory.
-- [ ] Add large synthetic catalog, cancellation, memory-bound, and recovery tests.
+- [x] Extend pressure-aware limits to rebuild staging and final-fit memory.
+- [x] Add large synthetic catalog, cancellation, memory-bound, and recovery tests.
+
+### Rebuild responsiveness and memory follow-up
+
+- [x] Commit the already-validated training-write batching separately from the
+  rebuild changes (`b525d3a`). Release tags and version numbers are unchanged.
+- [x] Propagate cooperative cancellation through row preparation, burst curation,
+  estimator selection and cross-validation, mixture discovery and source gates,
+  calibration and local correction, selector validation, and artifact staging.
+  Stop at Python checkpoints; allow one in-flight native fit to finish.
+- [x] Check cancellation during candidate staging and before activation. Verify
+  cancellation after fitting starts and during publication with disposable tests;
+  the previous generation, artifacts, and shared example evidence must survive.
+  Publication remains atomic: an HTTP cancel request that arrives after SQLite
+  acquires the publication write lock may not take effect before commit.
+- [x] Profile process RSS and elapsed time for synthetic rebuilds at 2,048 and
+  10,000 examples with 1,152-dimensional embeddings. Separate load/preparation,
+  fitting, selector, staging, and publication; record the fixture, environment,
+  and measurement limits. Choose the first memory optimization from the evidence
+  rather than introducing a new memory ceiling in this change.
+- [x] Run focused regressions, synthetic policy validation, and lint/format.
+  No Lightroom rerun is needed: evidence and fit output are unchanged.
+- [x] Standard backend suite: 749 passed. The index queue admission fixture now
+  isolates the background worker; the Chroma restore fixture closes previous
+  handles before binding a disposable database and verifies both restored and
+  new IDs.
+
+#### Rebuild memory baseline
+
+Run from `server/`, once per size in a fresh process:
+
+```sh
+uv run --locked python scripts/profile_policy_rebuild_memory.py --examples 2048
+uv run --locked python scripts/profile_policy_rebuild_memory.py --examples 10000
+```
+
+Baseline on `b525d3a`: macOS arm64, 32 GiB RAM, Python 3.12.16, two native
+compute threads. Each run seeded disposable Chroma with deterministic 1,152-D
+float32 vectors and four varying continuous targets in one SDR profile
+partition. All examples were retained and both runs selected one policy.
+Times exclude seeding and cleanup.
+
+| Phase | 2,048 examples: peak MiB / seconds | 10,000 examples: peak MiB / seconds |
+| --- | ---: | ---: |
+| Baseline after seeding | 217.8 / — | 259.8 / — |
+| Load | 312.1 / 0.167 | 411.0 / 0.785 |
+| Prepare | 473.9 / 0.922 | 1,323.9 / 4.768 |
+| Curate | 475.4 / 0.006 | 1,326.6 / 0.030 |
+| Fit | 735.5 / 3.000 | 2,046.5 / 8.226 |
+| Selector | 821.5 / 0.006 | 2,575.1 / 0.039 |
+| Staging and other overhead | 883.8 / 0.137 | 2,575.1 / 0.514 |
+| Publish | 883.8 / 0.965 | 2,880.0 / 4.726 |
+| Whole rebuild | 883.8 / 5.203 | 2,880.0 / 19.088 |
+
+RSS was sampled at phase boundaries and approximately every 10 ms. Peaks
+include earlier allocations still resident and can miss brief spikes. Staging
+is the time outside measured phase calls, including migrations, artifact
+writes, and cleanup. This is not a memory ceiling or a prediction for real
+catalogs, concurrent Lightroom/provider work, multiple partitions, or wider
+target sets.
+
+#### Bounded publication results (2026-11-22)
+
+| Fixture | Baseline peak RSS | Bounded peak RSS | Rebuild time, baseline -> bounded |
+| --- | ---: | ---: | ---: |
+| 2,048 examples | 883.8 MiB | 748.8 MiB | 5.203 s -> 6.764 s |
+| 10,000 examples | 2,880.0 MiB | 1,565.2-1,936.9 MiB | 19.088 s -> 23.365-45.303 s |
+
+The 10,000-row recheck ran without the focused test suite and recorded
+767.1 MiB during interleaved load/preparation, 1,549.5 MiB while fitting, and
+1,565.2 MiB during publication (down from 2,880.0 MiB at publication). The
+first run peaked during fitting instead. The range shows run-to-run variation;
+these runs demonstrate lower memory use, not a speedup. All examples, one
+partition, and one policy were retained at both sizes. The profiler exercises
+the core rebuild without the live governor callback. The background rebuild
+uses the existing critical-pressure signal at checkpoints; under critical
+pressure it stops the candidate with a retryable error. There is no
+catalog-size ceiling, corpus sampling, or mid-fit native preemption.
+Publication writes groups of at most 256 inside one transaction; an HTTP cancel
+blocked behind that transaction may arrive too late to stop commit.
+
+- [x] First memory optimization: serialize and bind policy-example rows in
+  bounded groups inside the existing activation transaction, without retaining
+  a second full-catalog list of Python floats and JSON payloads. Re-run these
+  fixtures to quantify the gain; verify publication rollback and identical
+  stored values. Then profile remaining preparation and fitting allocations
+  before setting pressure-aware limits.
+
+Final paired synthetic parity against `b525d3a`: both revisions used the same
+24-example synthetic fixture (seed 7, two folds, identical dataset fingerprint).
+Normalized RMSE was 0.0095338749 and selective coverage 24/24 in both. The
+stricter configuration of the labelled recommendation fixture produced 100%
+membership precision and 0% cross-policy leakage on six selected candidates.
+Both revisions rejected the one ambiguous candidate. The separate two-policy
+script reproduced global/oracle normalized RMSE of 0.14636/0.00596; the bounded
+scale benchmark passed at 600/2,048/10,000 examples. These are synthetic
+regression checks, not Lightroom quality estimates or exact-reuse promotion
+evidence.
+
+### Implemented follow-up and acceptance checks
+
+1. **Bound rebuild publication.** Keep array references until each example is
+   serialized and bind examples and memberships in bounded groups. Publish all
+   shared evidence and the active generation in one SQLite transaction. Test
+   multiple groups, exact stored values, cancellation and rollback after a
+   partial write. Re-run the 2,048- and 10,000-example RSS profiles.
+2. **Limit rebuild memory under pressure.** Prepare rows directly from bounded
+   Chroma pages rather than retaining a second full catalog. Use the existing
+   memory-pressure governor at preparation and fit boundaries. Under critical
+   pressure, stop safely, retain the active model, and give a retryable reason;
+   do not silently sample or change the training corpus. Test a pressure change
+   during a rebuild and recovery on retry. Document what one native fit can
+   still allocate between checks.
+3. **Verify generation and receipt lifecycle.** Exercise activation while a job
+   is pinned, a lost response, cancellation, recovery, and artifact pruning.
+   Verify original and virtual-copy receipt payloads in backend fixtures; the
+   Lightroom outbox and actual Develop readback remain human gates. Verify
+   bulk job-state updates at the existing seams; do not add a duplicate API.
+4. **Carry bounded burst state across requests.** Scope overlap to one active
+   operation and pinned generation, cap retained evidence, fail closed for
+   stale or out-of-order requests, and never revise a published inference.
+   Verify boundary continuity, caps, retries, cancellation, and isolation.
+5. **Batch independent inference by rendering partition.** Preserve each
+   photo's selector decisions, source features, local correction, policy
+   abstention, target recipe, receipt, and review. Fall back to the independent
+   path for failed or ineligible members. Compare the batched and independent
+   outputs and keep exact target reuse disabled by default.
+6. **Close automated and Lightroom gates.** Isolate the index queue and restore
+   tests, run focused regressions and the standard suite, compare synthetic
+   policy metrics, and validate plug-in packaging. Record the exact disposable
+   Lightroom acceptance steps and distinguish them from future exact-reuse and
+   Style Refinement promotion gates.
 
 ## 11. Remove dead or misleading Apply My Style controls
 
@@ -181,16 +317,22 @@ activation, and recovery contracts completed here.
 - [x] Synchronize English, Catalan, German, Spanish, and French resources.
 - [x] Run focused policy model, training route/service, operation, style-edit,
   rendering, history, and recovery tests.
-- [ ] Run `bash server/scripts/lint_format.sh`.
+- [x] Run `bash server/scripts/lint_format.sh`.
 - [x] Run `(cd server && uv run pytest test/)` or the repository-local equivalent.
 - [x] Run `python scripts/validate_lrc_plugin.py`.
 - [x] Run `python sync_translations.py` and verify no unintended resource drift.
-- [ ] Run policy evaluation scripts and compare normalized target error,
+- [x] Run policy evaluation scripts and compare normalized target error,
   selective coverage, membership precision, ambiguity abstention, and
   cross-policy leakage against the pre-change baseline.
 - [ ] Perform Lightroom human checks for first-launch defaults, remembered
   preferences, virtual-copy lineage, collection placement/focus, cancellation,
   per-photo review, profile/HDR gating, and completion messaging.
+
+2026-11-22 verification: the 749-test backend suite, Ruff, plug-in validator,
+Luacheck, translation synchronization, disposable plug-in bundle packaging, and
+git diff checks passed. StyLua was unavailable locally. macOS/Windows Lightroom
+and full ZIP upgrade checks are still open in
+[the human matrix](UI_HUMAN_TEST_MATRIX.md).
 
 Validation note (2026-08-09): the repository lint wrapper could not initialize
 the sandbox-inaccessible user uv cache. The installed Ruff executable was run
@@ -208,3 +350,7 @@ a pre-change catalog baseline was not available for a before/after comparison.
   when canonical indexed evidence is missing or stale.
 - Operation lookup, UI, virtual-copy lineage, readiness presentation, and burst
   batching changes: no training rerun by themselves.
+
+This pass changes batching and cancellation, not the source evidence or learned
+model: no Prepare Photos, Learn From My Edits, or Rebuild Styles rerun is
+required for existing catalogs.

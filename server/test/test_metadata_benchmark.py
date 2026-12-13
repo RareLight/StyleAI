@@ -93,7 +93,8 @@ def test_benchmark_service_returns_outputs_without_index_service(mocker):
     assert results[0]["timing"]["proxy_inspection_ms"] >= 0
     assert results[0]["timing"]["benchmark_item_total_ms"] >= 0
     assert results[0]["source_photo_id"] == "stable-photo-1"
-    assert results[0]["benchmark_variant"] == "baseline"
+    assert "benchmark_variant" not in results[0]
+    assert "thumbnail_jpeg" not in results[0]
     assert results[0]["inference"]["accepted_draft_tokens"] == 15
     assert results[0]["proxy"]["width"] == 12
     assert results[0]["contract_metrics"]["all_requested_fields_present"] is True
@@ -384,92 +385,80 @@ def test_benchmark_route_rejects_duplicate_photos_and_oversized_batches(mocker):
     assert "limited to 12" in oversized.get_json()["error"]
 
 
-def test_benchmark_route_validates_speculative_pairing():
-    app.config["TESTING"] = True
-    payload = base64.b64encode(_jpeg_bytes()).decode("ascii")
-    task = {"photo_id": "photo-1", "image": payload}
-
-    with app.test_client() as client:
-        unsupported_provider = client.post(
-            "/metadata_benchmark/run_batch",
-            json={
-                "tasks": [task],
-                "options": {
-                    **_options(),
-                    "draft_model": "draft:test",
-                    "benchmark_variant": "speculative",
-                },
-            },
-        )
-        missing_draft = client.post(
-            "/metadata_benchmark/run_batch",
-            json={
-                "tasks": [task],
-                "options": {
-                    **_options(),
-                    "provider": "lmstudio",
-                    "benchmark_variant": "speculative",
-                },
-            },
-        )
-
-    assert unsupported_provider.status_code == 400
-    assert "only for LM Studio" in unsupported_provider.get_json()["error"]
-    assert missing_draft.status_code == 400
-    assert "require draft_model" in missing_draft.get_json()["error"]
-
-
-def test_benchmark_route_accepts_automatic_mtp_without_draft_model(mocker):
-    app.config["TESTING"] = True
+def test_benchmark_ignores_legacy_decoding_options_and_requests_thumbnail(mocker):
     run = mocker.patch("routes.metadata_benchmark.run_benchmark_batch", return_value=[])
-    service = mocker.MagicMock()
-    service.get_active_provider.return_value = "lmstudio"
-    mocker.patch("routes.metadata_benchmark.get_analysis_service", return_value=service)
-    payload = base64.b64encode(_jpeg_bytes()).decode("ascii")
-
+    legacy = {
+        "benchmark_variant": "speculative",
+        "draft_model": "draft:test",
+        "speculation_mode": "full_draft",
+    }
+    task = {
+        "photo_id": "photo-1",
+        "image": base64.b64encode(_jpeg_bytes()).decode("ascii"),
+        "options": legacy,
+        "include_thumbnail": True,
+    }
     with app.test_client() as client:
         response = client.post(
             "/metadata_benchmark/run_batch",
-            json={
-                "tasks": [{"photo_id": "photo-1", "image": payload}],
-                "options": {
-                    **_options(),
-                    "provider": "lmstudio",
-                    "benchmark_variant": "speculative",
-                    "speculation_mode": "automatic_mtp",
-                },
-            },
+            json={"tasks": [task], "options": {**_options(), **legacy}},
         )
-
     assert response.status_code == 200
-    assert run.call_args.args[1]["speculation_mode"] == "automatic_mtp"
+    items, options = run.call_args.args
+    assert not legacy.keys() & options.keys()
+    assert not legacy.keys() & items[0]["options"].keys()
+    assert items[0]["include_thumbnail"] is True
 
 
-def test_benchmark_preflight_returns_provider_capability(mocker):
-    provider = mocker.MagicMock()
-    provider.is_available.return_value = True
-    provider.preflight_speculation.return_value = {
-        "capability": "unknown",
-        "reason": "runtime_probe_required",
-    }
-    service = SimpleNamespace(
-        providers={"lmstudio": provider},
-        get_active_provider=lambda: "lmstudio",
+def test_requested_thumbnail_uses_own_proxy_without_exif_or_input_changes(mocker):
+    analysis = mocker.Mock()
+    analysis.providers = {"ollama": object()}
+    analysis.get_active_provider.return_value = "ollama"
+    analysis.generate_metadata_single.return_value = MetadataGenerationResponse(
+        uuid="photo", success=True
     )
-    mocker.patch("routes.metadata_benchmark.get_analysis_service", return_value=service)
-
-    with app.test_client() as client:
-        response = client.post(
-            "/metadata_benchmark/preflight",
-            json={
-                "provider": "lmstudio",
-                "model": "unsloth/qwen-mtp@q4",
-                "speculation_mode": "automatic_mtp",
-            },
-        )
-
-    assert response.status_code == 200
-    assert response.get_json()["results"]["capability"] == "unknown"
-    provider.preflight_speculation.assert_called_once_with(
-        "unsloth/qwen-mtp@q4", "automatic_mtp", None
+    proxy = io.BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    exif[270] = "private description"
+    Image.new("RGB", (960, 640), "red").save(proxy, format="JPEG", exif=exif)
+    items = [
+        {"photo_id": "a", "image_data": proxy.getvalue(), "include_thumbnail": True},
+        {"photo_id": "b", "image_data": _jpeg_bytes(), "include_thumbnail": True},
+        {"photo_id": "c", "image_data": _jpeg_bytes()},
+    ]
+    a, b, c = run_benchmark_batch(items, _options(), analysis_service=analysis)
+    assert (
+        analysis.generate_metadata_single.call_args_list[0].args[1] == proxy.getvalue()
     )
+    assert "thumbnail_jpeg" not in c
+    for result, size in [(a, (320, 480)), (b, (12, 8))]:
+        data = base64.b64decode(result["thumbnail_jpeg"], validate=True)
+        assert b"private description" not in data
+        with Image.open(io.BytesIO(data)) as thumb:
+            assert thumb.format == "JPEG"
+            assert thumb.size == size
+            assert not thumb.getexif()
+
+
+def test_preview_error_preserves_metadata_and_inference_time(mocker):
+    service = mocker.Mock()
+    service.providers = {"ollama": object()}
+    service.get_active_provider.return_value = "ollama"
+    service.generate_metadata_single.return_value = MetadataGenerationResponse(
+        uuid="photo", success=True, caption="Still available"
+    )
+    clock = mocker.patch("services.metadata_benchmark.time", autospec=True)
+    clock.perf_counter.side_effect = [0.0, 0.125, 1.0, 1.25]
+    mocker.patch(
+        "services.metadata_benchmark._review_thumbnail", side_effect=OSError("bad jpeg")
+    )
+    (result,) = run_benchmark_batch(
+        [{"photo_id": "photo", "image_data": _jpeg_bytes(), "include_thumbnail": True}],
+        _options(),
+        analysis_service=service,
+    )
+    assert "thumbnail_jpeg" not in result
+    assert result["status"] == "succeeded"
+    assert result["caption"] == "Still available"
+    assert result["timing"]["benchmark_item_total_ms"] == 250
