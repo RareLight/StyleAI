@@ -4449,9 +4449,7 @@ function SearchIndexAPI.checkServerHealth()
 		if not hasAvailable and next(providers) ~= nil then
 			ErrorHandler.handleError(
 				LOC("$$$/StyleAI/Health/NoProviders=No AI metadata providers are available."),
-				LOC(
-					"$$$/StyleAI/Health/NoProvidersDetail=Choose a local metadata provider in Plug-in Manager."
-				)
+				LOC("$$$/StyleAI/Health/NoProvidersDetail=Choose a local metadata provider in Plug-in Manager.")
 			)
 		elseif #failedProviders > 0 then
 			log:warn("Some AI providers failed to initialize: " .. table.concat(failedProviders, ", "))
