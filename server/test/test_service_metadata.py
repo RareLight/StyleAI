@@ -265,9 +265,10 @@ def test_generate_metadata_single_no_providers_available(mocker):
     assert "No LLM providers available" in resp.error
 
 
-def test_generate_metadata_single_provider_exception_caught(service):
-    # Make the (stubbed) ollama provider blow up mid-call
-    service.providers["ollama"].generate_metadata.side_effect = RuntimeError("boom")
+def test_generate_metadata_single_provider_exception_caught(service, mocker):
+    sleep = mocker.patch("time.sleep")
+    generate = service.providers["ollama"].generate_metadata
+    generate.side_effect = [RuntimeError("transient"), RuntimeError("boom")]
 
     resp = service.generate_metadata_single(
         "uuid-x",
@@ -286,7 +287,10 @@ def test_generate_metadata_single_provider_exception_caught(service):
         },
     )
     assert resp.success is False
-    assert "boom" in resp.error
+    assert generate.call_count == 2
+    sleep.assert_called_once_with(2)
+    assert resp.retry_count == 1
+    assert resp.error == "boom"
 
 
 def test_canceled_metadata_job_never_calls_provider(service, mocker):

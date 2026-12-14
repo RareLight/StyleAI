@@ -60,4 +60,4 @@ print(modelSort.parameterCount(mixtral))
 """
     )
 
-    assert lines == ["26000000000.0", "56000000000.0"]
+    assert [float(value) for value in lines] == [26_000_000_000, 56_000_000_000]

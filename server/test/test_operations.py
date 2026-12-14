@@ -1,5 +1,5 @@
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -327,35 +327,38 @@ def test_terminal_job_pruning_keeps_recent_diagnostics(operation_db):
     assert operations.get_job(operation_db, job_ids[3]) is not None
 
 
+class _AdmissionSignal(threading.Event):
+    """Expose when a worker checks cancellation while holding the admission lock."""
+
+    def __init__(self):
+        super().__init__()
+        self.checked = threading.Event()
+
+    def is_set(self):
+        self.checked.set()
+        return super().is_set()
+
+
+def _claim(admission, resources, signal):
+    with admission.acquire(resources, cancel_event=signal):
+        return admission.snapshot()["in_use"]
+
+
 def test_resource_claims_are_atomic_and_bounded():
     admission = operations.ResourceAdmission({"accelerator": 1, "cpu": 2})
-    first_entered = threading.Event()
-    release_first = threading.Event()
-    second_entered = threading.Event()
+    signal = _AdmissionSignal()
+    claim = {"accelerator": 1, "cpu": 1}
 
-    def first_worker():
-        with admission.acquire({"accelerator": 1, "cpu": 2}):
-            first_entered.set()
-            release_first.wait(timeout=2)
-
-    def second_worker():
-        with admission.acquire({"accelerator": 1, "cpu": 1}):
-            second_entered.set()
-
-    first = threading.Thread(target=first_worker)
-    second = threading.Thread(target=second_worker)
-    first.start()
-    assert first_entered.wait(timeout=1)
-    second.start()
-    time.sleep(0.05)
-
-    assert second_entered.is_set() is False
-    assert admission.snapshot()["in_use"] == {"accelerator": 1, "cpu": 2}
-
-    release_first.set()
-    first.join(timeout=2)
-    second.join(timeout=2)
-    assert second_entered.is_set() is True
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with admission.acquire(claim):
+            waiter = pool.submit(_claim, admission, claim, signal)
+            assert signal.checked.wait(timeout=2)
+            snapshot = admission.snapshot()
+            assert snapshot["waiting"] == 1
+            # The spare CPU must remain available until the accelerator is free.
+            assert snapshot["in_use"] == claim
+            assert not waiter.done()
+        assert waiter.result(timeout=2) == claim
     assert admission.snapshot()["in_use"] == {"accelerator": 0, "cpu": 0}
 
 
@@ -371,141 +374,103 @@ def test_resource_claims_release_after_worker_failure():
     assert admission.snapshot()["waiting"] == 0
 
 
-def test_waiting_resource_claim_can_be_canceled():
-    admission = operations.ResourceAdmission({"accelerator": 1})
-    cancel = threading.Event()
-    waiting_finished = threading.Event()
-    errors = []
-
-    def waiting_worker():
-        try:
-            with admission.acquire({"accelerator": 1}, cancel_event=cancel):
-                raise AssertionError("canceled waiter must not be admitted")
-        except InterruptedError as exc:
-            errors.append(str(exc))
-        finally:
-            waiting_finished.set()
-
-    with admission.acquire({"accelerator": 1}):
-        waiter = threading.Thread(target=waiting_worker)
-        waiter.start()
-        time.sleep(0.05)
-        cancel.set()
-        assert waiting_finished.wait(timeout=1)
-    waiter.join(timeout=1)
-
-    assert errors == ["resource admission canceled"]
+def _cancel_waiter(pool, admission, claim):
+    signal = _AdmissionSignal()
+    waiter = pool.submit(_claim, admission, claim, signal)
+    assert signal.checked.wait(timeout=2)
+    assert admission.snapshot()["waiting"] == 1
+    signal.set()
+    with pytest.raises(InterruptedError, match="^resource admission canceled$"):
+        waiter.result(timeout=2)
     assert admission.snapshot()["waiting"] == 0
 
 
+def test_waiting_resource_claim_can_be_canceled():
+    claim = {"accelerator": 1}
+    admission = operations.ResourceAdmission(claim)
+    with ThreadPoolExecutor(max_workers=1) as pool, admission.acquire(claim):
+        _cancel_waiter(pool, admission, claim)
+
+
 def test_canceling_job_a_waiter_does_not_starve_job_b():
-    admission = operations.ResourceAdmission({"local_llm": 1})
-    cancel_a = threading.Event()
-    a_finished = threading.Event()
-    b_entered = threading.Event()
+    claim = {"local_llm": 1}
+    admission = operations.ResourceAdmission(claim)
+    cancel_a = _AdmissionSignal()
+    cancel_b = _AdmissionSignal()
 
-    def job_a():
-        try:
-            with admission.acquire({"local_llm": 1}, cancel_event=cancel_a):
-                raise AssertionError("canceled job A must not be admitted")
-        except InterruptedError:
-            pass
-        finally:
-            a_finished.set()
-
-    with admission.acquire({"local_llm": 1}):
-        waiter_a = threading.Thread(target=job_a)
-        waiter_a.start()
-        time.sleep(0.05)
-        cancel_a.set()
-        assert a_finished.wait(timeout=1)
-
-    def job_b():
-        with admission.acquire({"local_llm": 1}):
-            b_entered.set()
-
-    waiter_b = threading.Thread(target=job_b)
-    waiter_b.start()
-    assert b_entered.wait(timeout=1)
-    waiter_a.join(timeout=1)
-    waiter_b.join(timeout=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with admission.acquire(claim):
+            job_a = pool.submit(_claim, admission, claim, cancel_a)
+            assert cancel_a.checked.wait(timeout=2)
+            assert admission.snapshot()["waiting"] == 1
+            job_b = pool.submit(_claim, admission, claim, cancel_b)
+            assert cancel_b.checked.wait(timeout=2)
+            assert admission.snapshot()["waiting"] == 2
+            cancel_a.set()
+            with pytest.raises(InterruptedError, match="resource admission canceled"):
+                job_a.result(timeout=2)
+            assert admission.snapshot()["waiting"] == 1
+            assert not job_b.done()
+        assert job_b.result(timeout=2) == claim
     assert admission.snapshot()["in_use"] == {"local_llm": 0}
     assert admission.snapshot()["waiting"] == 0
 
 
-def test_repeated_canceled_waiters_release_all_admission_capacity():
-    admission = operations.ResourceAdmission({"local_llm": 1})
+@pytest.mark.parametrize(
+    "iterations",
+    [
+        pytest.param(2, id="regression"),
+        pytest.param(25, marks=pytest.mark.extended, id="stress"),
+    ],
+)
+def test_repeated_canceled_waiters_release_all_admission_capacity(iterations):
+    claim = {"local_llm": 1}
+    admission = operations.ResourceAdmission(claim)
 
-    with admission.acquire({"local_llm": 1}):
-        for _ in range(25):
-            cancel = threading.Event()
-            finished = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool, admission.acquire(claim):
+        for _ in range(iterations):
+            _cancel_waiter(pool, admission, claim)
 
-            def canceled_waiter():
-                try:
-                    with admission.acquire({"local_llm": 1}, cancel_event=cancel):
-                        raise AssertionError("canceled waiter must not run")
-                except InterruptedError:
-                    pass
-                finally:
-                    finished.set()
-
-            waiter = threading.Thread(target=canceled_waiter)
-            waiter.start()
-            cancel.set()
-            assert finished.wait(timeout=1)
-            waiter.join(timeout=1)
-
-    with admission.acquire({"local_llm": 1}):
-        assert admission.snapshot()["in_use"] == {"local_llm": 1}
+    with admission.acquire(claim):
+        assert admission.snapshot()["in_use"] == claim
     assert admission.snapshot()["in_use"] == {"local_llm": 0}
     assert admission.snapshot()["waiting"] == 0
 
 
 def test_maintenance_gate_drains_work_and_blocks_late_workflows():
     gate = operations.WorkflowMaintenanceGate()
-    first_entered = threading.Event()
-    release_first = threading.Event()
+    writer_signal = _AdmissionSignal()
+    late_signal = _AdmissionSignal()
     maintenance_entered = threading.Event()
     release_maintenance = threading.Event()
     late_entered = threading.Event()
 
-    def first_workflow():
-        with gate.workflow():
-            first_entered.set()
-            release_first.wait(timeout=2)
-
     def maintenance():
-        with gate.maintenance():
+        with gate.maintenance(cancel_event=writer_signal):
             maintenance_entered.set()
-            release_maintenance.wait(timeout=2)
+            assert release_maintenance.wait(timeout=5)
 
     def late_workflow():
-        with gate.workflow():
+        with gate.workflow(cancel_event=late_signal):
             late_entered.set()
 
-    first = threading.Thread(target=first_workflow)
-    writer = threading.Thread(target=maintenance)
-    late = threading.Thread(target=late_workflow)
-    first.start()
-    assert first_entered.wait(timeout=1)
-    writer.start()
-    deadline = time.time() + 1
-    while gate.snapshot()["maintenance_waiting"] == 0 and time.time() < deadline:
-        time.sleep(0.01)
-    late.start()
-
-    assert maintenance_entered.is_set() is False
-    assert late_entered.is_set() is False
-    release_first.set()
-    assert maintenance_entered.wait(timeout=1)
-    assert late_entered.is_set() is False
-    release_maintenance.set()
-
-    first.join(timeout=1)
-    writer.join(timeout=1)
-    late.join(timeout=1)
-    assert late_entered.is_set() is True
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            with gate.workflow():
+                writer = pool.submit(maintenance)
+                assert writer_signal.checked.wait(timeout=2)
+                assert gate.snapshot()["maintenance_waiting"] == 1
+                late = pool.submit(late_workflow)
+                assert late_signal.checked.wait(timeout=2)
+                assert not maintenance_entered.is_set()
+                assert not late_entered.is_set()
+            assert maintenance_entered.wait(timeout=2)
+            assert not late_entered.is_set()
+        finally:
+            release_maintenance.set()
+        writer.result(timeout=2)
+        late.result(timeout=2)
+    assert late_entered.is_set()
     assert gate.snapshot() == {
         "active_workflows": 0,
         "maintenance_active": False,
@@ -515,23 +480,28 @@ def test_maintenance_gate_drains_work_and_blocks_late_workflows():
 
 def test_nested_workflow_does_not_deadlock_behind_waiting_maintenance():
     gate = operations.WorkflowMaintenanceGate()
-    maintenance_entered = threading.Event()
+    writer_signal = _AdmissionSignal()
 
     def maintenance():
-        with gate.maintenance():
-            maintenance_entered.set()
+        with gate.maintenance(cancel_event=writer_signal):
+            assert gate.snapshot()["active_workflows"] == 0
 
-    with gate.workflow():
-        writer = threading.Thread(target=maintenance)
-        writer.start()
-        deadline = time.time() + 1
-        while gate.snapshot()["maintenance_waiting"] == 0 and time.time() < deadline:
-            time.sleep(0.01)
+    with ThreadPoolExecutor(max_workers=1) as pool:
         with gate.workflow():
-            assert gate.snapshot()["active_workflows"] == 1
-
-    writer.join(timeout=1)
-    assert maintenance_entered.is_set() is True
+            writer = pool.submit(maintenance)
+            assert writer_signal.checked.wait(timeout=2)
+            assert gate.snapshot()["maintenance_waiting"] == 1
+            # Bound a regression that tries to queue behind the writer.
+            cancel = threading.Event()
+            deadline = threading.Timer(2, cancel.set)
+            deadline.start()
+            try:
+                with gate.workflow(cancel_event=cancel):
+                    assert gate.snapshot()["active_workflows"] == 1
+            finally:
+                deadline.cancel()
+                deadline.join()
+        writer.result(timeout=2)
 
 
 def test_memory_pressure_only_scales_effective_limits_downward():

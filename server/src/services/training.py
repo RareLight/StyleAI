@@ -1473,26 +1473,41 @@ def query_similar_training_examples(
     return examples
 
 
-def clear_all_training_examples() -> int:
-    """Delete every training example. Returns the number removed."""
+def clear_all_training_data() -> tuple[int, int]:
+    """Clear training and derived policies while the caller holds maintenance."""
+    from . import db, policy_runtime
+
+    db.create_persistent_backup(reason="pre-delete-training")
     _ensure_initialized()
-    if _training_collection is None:
-        return 0
-    removed = 0
-    while True:
-        try:
-            result = _training_collection.get(
-                include=[], limit=TRAINING_PAGE_SIZE, offset=0
-            )
-        except _ChromaInternalError:
-            break
-        ids = result.get("ids") or []
-        if not ids:
-            break
-        _training_collection.delete(ids=ids)
-        removed += len(ids)
-    logger.info("Cleared all %d training examples.", removed)
-    return removed
+    collection = _training_collection
+    if collection is None:
+        raise RuntimeError("Training storage is unavailable")
+
+    def first_page(remaining: int) -> list[str]:
+        ids = collection.get(include=[], limit=TRAINING_PAGE_SIZE, offset=0)["ids"]
+        if not ids or len(ids) > remaining:
+            raise RuntimeError("Inconsistent training page during deletion")
+        return ids
+
+    # Fail before resetting policies if even the first page is unreadable.
+    total = remaining = collection.count()
+    ids = first_page(remaining) if remaining else []
+    try:
+        # Invalidate learned models before any of their examples disappear.
+        styles_removed = policy_runtime.reset_policy_state()
+        while remaining:
+            collection.delete(ids=ids)
+            if collection.count() != remaining - len(ids):
+                raise RuntimeError("Could not verify training deletion")
+            remaining -= len(ids)
+            if remaining:
+                ids = first_page(remaining)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Training deletion incomplete. Verified {total - remaining} of {total} "
+            "examples removed. Retry or restore the pre-deletion backup."
+        ) from exc
+    return total, styles_removed
 
 
 # ---------------------------------------------------------------------------

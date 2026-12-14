@@ -1037,19 +1037,16 @@ def delete_training_example(photo_id: str):
 
 
 @training_bp.route("/training", methods=["DELETE"])
+@training_bp.route("/training/all", methods=["DELETE"])
 def clear_training_examples():
     try:
-        from services import policy_runtime
-
         with operations.admission.acquire(
             {"training_upload": 1, "maintenance": 1, "catalog_write": 1},
             priority=20,
         ):
-            from services import db as service_db
-
-            service_db.create_persistent_backup(reason="pre-delete-training")
-            styles_removed = policy_runtime.reset_policy_state()
-            examples_removed = training_service.clear_all_training_examples()
+            examples_removed, styles_removed = (
+                training_service.clear_all_training_data()
+            )
         return jsonify(
             {
                 "status": "ok",
@@ -1059,30 +1056,4 @@ def clear_training_examples():
         ), 200
     except Exception as exc:
         logger.error("Failed to clear training examples: %s", exc, exc_info=True)
-        return jsonify({"error": str(exc)}), 500
-
-
-@training_bp.route("/training/all", methods=["DELETE"])
-def clear_all_data():
-    try:
-        from services import policy_runtime
-
-        with operations.admission.acquire(
-            {"training_upload": 1, "maintenance": 1, "catalog_write": 1},
-            priority=20,
-        ):
-            from services import db as service_db
-
-            service_db.create_persistent_backup(reason="pre-delete-training")
-            styles_removed = policy_runtime.reset_policy_state()
-            examples_removed = training_service.clear_all_training_examples()
-        return jsonify(
-            {
-                "status": "ok",
-                "removed": examples_removed,
-                "styles_removed": styles_removed,
-            }
-        ), 200
-    except Exception as exc:
-        logger.error("Failed to clear all training data: %s", exc, exc_info=True)
         return jsonify({"error": str(exc)}), 500

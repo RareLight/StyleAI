@@ -19,28 +19,61 @@ local preflight = require('TrainingPreflight')
 {body}
 """
     completed = subprocess.run(
-        [LUA, "-e", script], check=True, capture_output=True, text=True
+        [LUA, "-e", script], check=True, capture_output=True, text=True, timeout=10
     )
     return completed.stdout.strip().splitlines()
 
 
-def test_preflight_pages_large_deduplicated_input_in_original_order():
+@pytest.mark.parametrize(
+    "size, expected_pages",
+    [
+        (0, []),
+        (1, [1]),
+        (1000, [1000]),
+        (1001, [1000, 1]),
+        (2500, [1000, 1000, 500]),
+        (5000, [1000] * 5),
+        (5001, [1000] * 5 + [1]),
+        (10000, [1000] * 10),
+    ],
+)
+def test_preflight_pages_deduplicated_input_in_original_order(size, expected_pages):
     lines = _run_lua(
+        f"local size = {size}\n"
         """
-local ids = {}
-for i = 1, 2500 do table.insert(ids, 'p' .. tostring(i)) end
-table.insert(ids, 'p1')
-local pages = {}
+local ids, expected, existing, needed = {}, {}, {}, {}
+for i = 1, size do
+    local id = 'p' .. tostring(i)
+    table.insert(expected, id)
+    table.insert(ids, id)
+    table.insert(i % 2 == 0 and existing or needed, id)
+    if i == 999 then table.insert(ids, 'p1') end
+end
+if size > 1 then table.insert(ids, 'p1') end
+local pages, requested = {}, {}
 local ok, result = preflight.run(ids, false, nil, function(chunk)
     table.insert(pages, #chunk)
-    return { existing_photo_ids = {}, needed_photo_ids = chunk }
+    for _, id in ipairs(chunk) do table.insert(requested, id) end
+    -- Reverse the response to distinguish selection order from server order.
+    local found, missing = {}, {}
+    for i = #chunk, 1, -1 do
+        local id = chunk[i]
+        table.insert(tonumber(id:sub(2)) % 2 == 0 and found or missing, id)
+    end
+    return { existing_photo_ids = found, needed_photo_ids = missing }
 end)
-print(tostring(ok), table.concat(pages, ','), #result.needed_photo_ids,
-    result.needed_photo_ids[1], result.needed_photo_ids[#result.needed_photo_ids])
+assert(ok, result)
+local function checkOrder(actual, wanted)
+    assert(#actual == #wanted)
+    for i, id in ipairs(wanted) do assert(actual[i] == id, i) end
+end
+checkOrder(requested, expected)
+checkOrder(result.existing_photo_ids, existing)
+checkOrder(result.needed_photo_ids, needed)
+for _, count in ipairs(pages) do print(count) end
 """
     )
-
-    assert lines == ["true\t1000,1000,500\t2500\tp1\tp2500"]
+    assert [int(line) for line in lines] == expected_pages
 
 
 def test_preflight_partial_page_failure_stops_without_returning_partial_state():

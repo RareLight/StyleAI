@@ -480,3 +480,44 @@ def test_add_batch_repeated_photo_id_splits_write_windows(catalog, mocker):
     assert results[1]["warning"] == "Skipped dup: Already trained"
     assert results[2]["warning"] == "Skipped dup: Already trained"
     assert [call.kwargs["ids"] for call in upsert.call_args_list] == [["dup"]]
+
+
+def test_partial_training_deletion_can_restore_original_examples(catalog, monkeypatch):
+    from chromadb.errors import InternalError
+    from services import policy_runtime
+    from test_policy_runtime import _examples
+
+    run_migrations(catalog)
+    server_lifecycle.recover_catalog_session()
+    chroma.add_image("keep", [1.0, 0.0], {"title": "search"})
+    training._ensure_initialized()
+    collection = training._training_collection
+    collection.add(ids=["keep", "other"], embeddings=[[1.0, 0.0], [0.0, 1.0]])
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            training, "iter_training_examples_with_embeddings", lambda **kw: _examples()
+        )
+        generation = policy_runtime.rebuild_active_generation()["generation_id"]
+    assert policy_runtime.active_generation_id() == generation
+    monkeypatch.setattr(training, "TRAINING_PAGE_SIZE", 1)
+    original = collection.get
+
+    def fail_second_page(**kwargs):
+        if collection.count() == 1:
+            raise InternalError("simulated storage failure")
+        return original(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collection, "get", fail_second_page)
+        response = app.test_client().delete("/training/all")
+    assert response.status_code == 500
+    assert "1 of 2" in response.get_json()["error"]
+    assert collection.count() == 1
+    assert policy_runtime.active_generation_id() is None
+    assert chroma.get_image("keep")["metadatas"][0]["title"] == "search"
+    (backup,) = (Path(catalog) / "backups").glob("*-pre-delete-training-*.zip")
+    assert db.restore_backup_archive(str(backup))["success"]
+    assert training.get_training_count() == 2
+    assert policy_runtime.active_generation_id() == generation
+    policy_runtime.invalidate_runtime_cache()
+    assert chroma.get_image("keep")["metadatas"][0]["title"] == "search"
