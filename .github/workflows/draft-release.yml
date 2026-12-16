@@ -1,0 +1,73 @@
+name: Create draft release
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+concurrency:
+  group: draft-${{ github.head_ref || format('codex/release-{0}', github.ref_name) }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'codex/release-v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Validate and tag the exact merged commit
+        id: version
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$GITHUB_SHA" == "$MERGE_SHA" ]]
+            tag="${GITHUB_HEAD_REF#codex/release-}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          uv run --no-project --python 3.12 scripts/validate_release_version.py "$tag"
+          bash scripts/draft-release.sh tag "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: tag
+    uses: ./.github/workflows/release.yml
+    with:
+      release_tag: ${{ needs.tag.outputs.tag }}
+
+  draft:
+    needs: [tag, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: styleai-*
+          path: release
+          merge-multiple: true
+      - name: Verify both packages and save an unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+        run: bash scripts/draft-release.sh draft "$TAG"

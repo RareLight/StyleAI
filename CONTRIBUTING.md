@@ -58,10 +58,11 @@ to execute and fail on skips. Run from the repository root.
 Run `bash server/scripts/lint_format.sh`, `luacheck plugin/StyleAI.lrdevplugin`
 and `stylua --check plugin/StyleAI.lrdevplugin` (StyLua 2.4.1). Changes to
 editing policies or recommendations also require the extended gate.
-The **Server tests** workflow accepts manual gate selection. Its release mode validates
-without publishing. The separate release workflow depends on that gate before
-freezing and smoke-testing each platform. The self-hosted local runner may run
-plain pytest as an additional packaged-interpreter check.
+**Server tests** validates the code. **Build test packages** adds temporary
+downloads. To ship a version, follow the [release guide](docs/wiki/Developer-Guide.md#publish-a-version)
+and run **Prepare new release**. Reserve `codex/release-v*` branches for that
+workflow. Merging one into `main` starts **Create draft release**. Pushing a
+matching version tag directly also starts it. Publication is always manual.
 
 ### Interpreting results
 

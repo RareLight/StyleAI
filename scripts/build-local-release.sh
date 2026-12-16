@@ -72,11 +72,11 @@ fi
 if [[ ! "$VERSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   echo "Invalid version label; use only letters, numbers, dots, underscores and hyphens." >&2; exit 2
 fi
+export UV_PYTHON_INSTALL_DIR="$ROOT_DIR/server/.python-managed"
 if [[ "$VERSION" == v* ]]; then
-  python3 scripts/validate_release_version.py "$VERSION"
+  uv run --no-project --python 3.12 --managed-python scripts/validate_release_version.py "$VERSION"
 fi
 # uv-managed Python lives in the checkout, independently of Conda/system Python.
-export UV_PYTHON_INSTALL_DIR="$ROOT_DIR/server/.python-managed"
 uv sync --project "$ROOT_DIR/server" --locked --dev --managed-python
 uv run --project "$ROOT_DIR/server" --locked python scripts/validate_lrc_plugin.py
 uv run --project "$ROOT_DIR/server" --locked python -c 'from scripts.smoke_release_backend import check_port; check_port()'
