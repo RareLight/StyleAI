@@ -1,6 +1,6 @@
 [project]
 name = "styleai-server"
-version = "0.8.2"
+version = "0.9.0"
 description = "Local backend for StyleAI image analysis, metadata generation, and learned Lightroom editing policies"
 readme = "README.md"
 requires-python = ">=3.12.0"
