@@ -27,7 +27,7 @@ jobs:
             ./server/test
             ./server/scripts/check_suite.py
       - name: Formatting (Lua)
-        uses: JohnnyMorganz/stylua-action@v4
+        uses: JohnnyMorganz/stylua-action@v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           version: v2.4.1
