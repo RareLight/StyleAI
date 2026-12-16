@@ -1,0 +1,44 @@
+name: Prepare new release
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version change (continue-rc keeps the current candidate's version)
+        required: true
+        type: choice
+        options: [patch, minor, major, custom, continue-rc]
+      channel:
+        description: Stable release or release candidate
+        type: choice
+        required: true
+        options: [stable, rc]
+      custom:
+        description: Only for custom (e.g. 0.9.0)
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main as the release source
+        if: github.ref != 'refs/heads/main'
+        run: echo "::error::Run Prepare new release from main" && exit 1
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Update versions and open a release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          CHANNEL: ${{ inputs.channel }}
+          CUSTOM: ${{ inputs.custom }}
+        run: bash scripts/prepare-release.sh

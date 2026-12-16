@@ -1,10 +1,14 @@
-name: Build release packages
+name: Build test packages
 
 on:
   push:
     branches: [dev]
-    tags: ['v*']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -30,29 +34,21 @@ jobs:
             executable: dist/styleai-server/styleai-server.exe
     steps:
       - uses: actions/checkout@v6
-      - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python scripts/validate_release_version.py "$RELEASE_TAG"
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - name: Sync locked dependencies
         run: uv sync --project server --locked --dev
       - name: Freeze backend
-        run: uv run --project server pyinstaller styleai_server.spec --noconfirm
+        run: uv run --project server --locked pyinstaller styleai_server.spec --noconfirm
       - name: Smoke test frozen backend
         run: uv run --project server --locked python scripts/smoke_release_backend.py ${{ matrix.executable }}
       - name: Package release
         shell: bash
         env:
-          BUILD_REF: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            VERSION="$BUILD_REF"
-          else
-            VERSION="build-${GITHUB_SHA:0:12}"
-          fi
+          VERSION="${RELEASE_TAG:-build-${GITHUB_SHA:0:12}}"
           python scripts/package_release.py --backend dist/styleai-server --platform '${{ matrix.platform }}' --version "$VERSION" --output release
       - uses: actions/upload-artifact@v6
         with:
@@ -61,23 +57,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  summary:
+    if: inputs.release_tag == ''
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: styleai-*
-          path: release
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          body: 'Extract the complete archive and follow INSTALL.md inside. Builds are unsigned; macOS builds are not notarized.'
-          files: release/*
-          fail_on_unmatched_files: true
+      - name: Find your test downloads
+        run: |
+          echo "Both test packages and checksums are available under **Artifacts** for 14 days. No tag or GitHub release was created. To release, run **Prepare new release** on main." >> "$GITHUB_STEP_SUMMARY"

@@ -37,6 +37,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      - name: Check plug-in, backend and locked project versions
+        run: uv run --no-project --python 3.12 scripts/validate_release_version.py
       - name: Run isolated tests, coverage and plug-in checks
         working-directory: server
         env:

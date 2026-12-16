@@ -459,12 +459,37 @@ catalog.
 
 ## Release and documentation discipline
 
-The release workflow syncs the locked `uv` environment, freezes the backend
-with PyInstaller, includes OpenCLIP package data and migration modules, and
-smoke-tests it against a disposable database before packaging. A push to `dev`
-or a manual workflow run uploads ZIP artifacts; a `v*` tag creates a draft
-GitHub release after both platform builds pass. Review and publish the draft
-separately.
+### Test a build
+
+In [Actions](https://github.com/RareLight/StyleAI/actions), choose **Build test
+packages → Run workflow** and select a branch. Open the finished run and
+download the ZIPs under **Artifacts** within 14 days. The version stays the
+same. Pushes to `dev` do this automatically.
+
+### Publish a version
+
+1. Merge the changes you want to ship into `main`. Ordinary merges run checks
+   and leave the version alone.
+2. Choose **Actions → Prepare new release → Run workflow** on `main`. Pick
+   **patch** for fixes, **minor** for features, **major** for a new major
+   version, or **custom** for an exact higher number. Choose **stable** for
+   normal releases. For example, **minor** takes `0.8.2` to `0.9.0`.
+3. Follow the run summary link to the pull request (PR) proposing the version
+   change. Click **Create pull request** if prompted. Review the version files,
+   approve pending checks if requested, and merge once checks pass.
+4. **Create draft release** tags the merged commit, runs tests, builds both
+   platforms and verifies their checksums. Open [Releases](https://github.com/RareLight/StyleAI/releases),
+   edit the draft, review the notes and test both downloads before clicking
+   **Publish release**. A green build can still be an unpublished draft.
+
+**Testing a candidate?** Choose **rc** to create a prerelease like `v0.9.0-rc.1`.
+Next, choose **continue-rc** with **rc** for another candidate or **stable**
+to finish `v0.9.0`. Candidate users should download the final ZIP manually
+because the plug-in compares only the three numbers.
+
+**Runner unavailable?** Open the failed **Create draft release** run and
+choose **Re-run all jobs**. This rebuilds the same commit. Never move its
+tag. If the code needs a fix, merge it and prepare a newer version.
 
 ### Build an Apple silicon release locally
 
@@ -492,9 +517,9 @@ To choose a label and destination:
 bash scripts/build-local-release.sh --version v0.8.2 --output dist/release
 ```
 
-Labels beginning with `v` must match the numeric versions in `Info.lua`,
-`server/src/version_info.py`, and `server/pyproject.toml`; prerelease suffixes
-are allowed. Existing archives with the same name are replaced. Keep enough
+Labels beginning with `v` must match the checked-in backend tag, including
+any prerelease suffix. The validator also checks the plug-in, project and
+lockfile versions. Existing archives with the same name are replaced. Keep enough
 free disk space for the frozen backend and archive. Builds are unsigned and not
 notarized. Upload the resulting ZIP and checksum to a GitHub release manually
 when distributing a local build. The macOS script cannot build Windows binaries;
