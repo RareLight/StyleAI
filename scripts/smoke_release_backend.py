@@ -135,6 +135,31 @@ def smoke_test(executable):
             )
             try:
                 initialize_database(process, db_path, plugin_release())
+                status, payload = request_owned_backend(
+                    process,
+                    psutil.Process(process.pid),
+                    "POST",
+                    "/models/preview",
+                    json.dumps({"provider": "bundled"}),
+                    {"Content-Type": "application/json"},
+                )
+                items = (payload.get("results") or {}).get("items")
+                if (
+                    status != 200
+                    or not items
+                    or any(item["installed"] for item in items)
+                ):
+                    raise RuntimeError(
+                        f"Bundled vision runtime check failed: {payload}"
+                    )
+                status, payload = request_owned_backend(
+                    process, psutil.Process(process.pid), "GET", "/metadata/provider"
+                )
+                providers = (payload.get("results") or {}).get(
+                    "supported_providers", []
+                )
+                if status != 200 or set(providers) != {"bundled", "custom", "disabled"}:
+                    raise RuntimeError(f"Unexpected provider list: {payload}")
             except Exception as exc:
                 raise RuntimeError(
                     f"Smoke test failed: {exc}\n{log.read_text(errors='replace')}"

@@ -3,6 +3,27 @@
 Use a backed-up disposable Lightroom Classic catalog. Do not confirm deletion,
 pruning, or restore actions against the production catalog.
 
+## Local models
+
+1. Open **Manage Local Models…** from Plug-in Manager and from onboarding.
+   Check that labels, long names, download sizes and status messages fit on
+   both platforms. Changing the source and choosing Cancel keeps the saved
+   model. Confirm only one radio button is selected. The URL, model ID,
+   masked API key and Test appear only in custom mode. Change the URL and
+   check that the key clears. Save a disposable key, reopen and verify
+   masking, then clear it, save, and verify unauthenticated access. Check
+   that Prepare Photos and the benchmark hide custom API sampling controls.
+2. With an empty test cache, download the smaller bundled model. Check progress,
+   close and reopen the dialog, then save the installed model. Restart offline.
+   Confirm the model is still offered and no second download is required.
+3. Generate captions for two visually different images in Prepare Photos.
+   Check that each caption describes its own photo. Confirm that the benchmark
+   lists only installed choices. Configure a local API in a test environment.
+   Confirm Test connection sends only the synthetic sample and Prepare Photos
+   uses the saved model ID after restarting the service. Verify that a saved
+   legacy provider becomes Disabled without contacting another app.
+4. Disable metadata and verify that search and learned editing still work.
+
 ## Learned editing and release acceptance
 
 Use the exact plug-in and backend build being evaluated on macOS and Windows.
@@ -98,7 +119,7 @@ acceptance pass. Those have separate held-out and Lightroom decision gates.
    Manager.
 3. Open Plugin Manager and verify the Status & Setup, Styles, Data & Recovery,
    Diagnostics, Updates, and About sections appear in that order. Confirm
-   overall, background service, vision model, optional metadata model,
+   overall, background service, SigLIP2, optional metadata model,
    learned-style counts, versions, and the abbreviated catalog-local data path
    are readable without relying on color.
 4. Resize the Plugin Manager pane narrow and wide. Verify paths and explanatory
@@ -125,7 +146,7 @@ acceptance pass. Those have separate held-out and Lightroom decision gates.
 1. Start from an upgraded preference set with legacy `auditLlmInputs=true` and
    a legacy destination. Confirm capture loads off while the old destination is
    retained.
-2. With capture off, run metadata generation through Ollama and LM Studio.
+2. With capture off, run metadata generation through both metadata sources.
    Confirm no default diagnostic directory is created and no files are written.
 3. Enable capture. Generate metadata and verify each accepted photo creates its
    own original diagnostic image in the displayed local destination.
@@ -186,7 +207,7 @@ acceptance pass. Those have separate held-out and Lightroom decision gates.
    both enabling and disabling the option persist after a completed dialog.
    Crop and straighten should still default off.
 3. Exercise profile/HDR Off, Suggest, and Auto without a local metadata LLM;
-   trained editing should remain available when the vision model is ready.
+   trained editing should remain available when SigLIP2 is ready.
 4. For all safety combinations, compare the bound summary with the actual
    target (original/copy), review behavior, crop, and rotation.
 5. Verify recipe details are read-only and scrollable; the global choice and

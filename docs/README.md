@@ -19,9 +19,12 @@ architecture.
   tracks the implemented conservative batching/coherence foundation and the
   remaining held-out and human release gates for exact target reuse.
 
-## Future development gates
+## Local photo descriptions
 
-- [Built-in local tagging on Apple silicon](LLM_METADATA_BENCHMARK_IMPLEMENTATION_CHECKLIST.md#built-in-local-tagging-on-apple-silicon) is deferred. The gate covers a bundled `llama-server`, an optional model download, and the Lightroom evidence needed for a release decision.
+- [Choosing a Local Metadata Model](wiki/Help-Choosing-AI-Model.md) covers
+  built-in llama.cpp, the shared Hugging Face cache and manual local APIs.
+- [Lightroom validation](UI_HUMAN_TEST_MATRIX.md#local-models) covers source
+  switching, model downloads, authentication and captioning checks.
 
 ## Source of truth
 

@@ -402,6 +402,13 @@ def unload_all_resources():
     except Exception as e:
         logger.error(f"Failed to unload training ChromaDB: {e}")
 
+    try:
+        from services.metadata import unload_bundled
+
+        unload_bundled()
+    except Exception:
+        logger.error("Failed to unload bundled vision model", exc_info=True)
+
     # 4. Final GC
     import gc
 
@@ -449,6 +456,10 @@ def _has_live_work() -> bool:
     try:
         from services import operations
 
+        from services.vision_models import download_status
+
+        if download_status()["state"] == "downloading":
+            return True
         if any(
             amount > 0 for amount in operations.admission.snapshot()["in_use"].values()
         ):
@@ -773,12 +784,6 @@ def request_shutdown():
                 logger.info("Shutdown request received")
             except Exception:
                 pass
-            try:
-                from services.axengine_runtime import get_axengine_runtime
-
-                get_axengine_runtime().request_owned_stop()
-            except Exception:
-                logger.exception("Unable to signal managed AX Engine during shutdown")
             active_work = False
             try:
                 from services.index import active_embeddings_uuids, stop_index_queue

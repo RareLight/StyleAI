@@ -427,6 +427,71 @@ stub.command = nil
 assert(api.startServer({ readyTimeoutSeconds = 5, lockStaleSeconds = 1 }))
 assert(stub.command and stub.command:find("launchctl bootstrap", 1, true))
 assert(not io.open(lockPath, "r"))
+
+-- Lightroom quit during launch, then reopened 31 seconds after acquiring
+-- the lock. The old managed server exited with its owner. The new one
+-- needs another 25 seconds after bootstrap to become ready.
+local previousPing = api.pingServer
+local previousExecute = LrTasks.execute
+local function interruptedLaunch(age)
+    local file = assert(io.open(lockPath, "w"))
+    file:write("ts=" .. tostring(clock - age))
+    file:close()
+end
+for _, start in ipairs({api.startServer, api.repairBackend}) do
+    local began = clock
+    local bootstrapped
+    interruptedLaunch(31)
+    api.pingServer = function()
+        return bootstrapped ~= nil and clock >= bootstrapped + 25
+    end
+    LrTasks.execute = function(command)
+        if command:find("launchctl bootstrap", 1, true) then
+            assert(not bootstrapped, "duplicate bootstrap")
+            bootstrapped = clock
+            return 0
+        end
+        return 1
+    end
+    assert(start(), "abandoned startup lock prevented relaunch")
+    assert(bootstrapped and bootstrapped >= began + 89)
+    assert(not io.open(lockPath, "r"))
+end
+
+-- Repair joins the same startup. Its original timeout can pass while the
+-- previous lock expires and the new service starts, without a second launch.
+interruptedLaunch(5)
+local bootstrapped
+local realPcall = LrTasks.pcall
+LrTasks.pcall = function(fn, ...) return true, fn(...) end -- yieldable SDK call
+LrTasks.execute = function(command)
+    assert(command:find("launchctl bootstrap", 1, true) and not bootstrapped)
+    bootstrapped = clock
+    return 0
+end
+api.pingServer = function() return bootstrapped and clock >= bootstrapped + 25 end
+local startup = coroutine.create(function() assert(api.startServer()) end)
+LrTasks.sleep = function()
+    if coroutine.running() == startup then return coroutine.yield() end
+    clock = clock + 1
+    assert(coroutine.resume(startup))
+end
+assert(coroutine.resume(startup))
+assert(api.repairBackend(), "repair abandoned the active startup")
+assert(coroutine.status(startup) == "dead")
+LrTasks.pcall = realPcall
+LrTasks.sleep = function() clock = clock + 1 end
+
+-- A still-starting server can become available while we wait. Reuse
+-- that server and leave the other attempt's lock alone.
+interruptedLaunch(1)
+local availableAt = clock + 3
+api.pingServer = function() return clock >= availableAt end
+LrTasks.execute = function() error("unexpected launch") end
+assert(api.repairBackend())
+assert(os.remove(lockPath))
+api.pingServer = previousPing
+LrTasks.execute = previousExecute
 stub.exists[lockPath] = nil
 os.time = previousTime
 LrDate.currentTime = previousCurrentTime
@@ -746,10 +811,14 @@ def test_release_builder_preflight_and_label_forwarding(
     bin_dir.mkdir()
     for name in ("dirname", "mktemp", "rm", "mkdir", "touch"):
         (bin_dir / name).symlink_to(shutil.which(name))
-    for name in ("git", "lua", "luac"):
+    for name in ("lua", "luac"):
         if name != missing:
             (bin_dir / name).symlink_to(shutil.which("true"))
     for name, body in {
+        "git": """
+test "$1" = config && test "$2" = --local && test "$6" = styleai.developmentIdentity || exit 1
+echo "$LOCAL_FINGERPRINT"
+""",
         "uname": 'if [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi',
         "uv": """
 touch "$UV_CALLED"
@@ -787,7 +856,8 @@ done
         "PATH": str(bin_dir),
         "UV_CALLED": str(marker),
         "PYTHON": sys.executable,
-        "EXPECTED_LOCAL_SIGNING": identity,
+        "LOCAL_FINGERPRINT": "A" * 40,
+        "EXPECTED_LOCAL_SIGNING": "A" * 40 if version == "local-signed" else identity,
         "EXPECTED_LOCAL_MODE": "1" if version == "local-signed" else "0",
     }
     environment.pop("STYLEAI_MACOS_CODESIGN_IDENTITY", None)
@@ -815,7 +885,7 @@ done
         assert not marker.exists()
     elif version == "local-signed" and (identity or notary_profile):
         assert result.returncode == 2
-        assert "local-signed selects Apple Development automatically" in result.stderr
+        assert "For local-signed" in result.stderr
         assert (
             "unset STYLEAI_MACOS_CODESIGN_IDENTITY and STYLEAI_MACOS_NOTARY_PROFILE"
             in result.stderr
@@ -838,6 +908,7 @@ def _run_signing_spec(monkeypatch, *, argv=(), identity=None, security_run=None)
     utils.__path__ = []
     hooks = ModuleType("PyInstaller.utils.hooks")
     hooks.collect_data_files = lambda _name: []
+    hooks.collect_dynamic_libs = lambda name: [("libllama.dylib", name + "/lib")]
     hooks.copy_metadata = lambda _name: []
     monkeypatch.setitem(sys.modules, "PyInstaller", installer)
     monkeypatch.setitem(sys.modules, "PyInstaller.utils", utils)
@@ -937,10 +1008,8 @@ def test_local_sign_spec_rejects_missing_or_ambiguous_identity(
         _run_signing_spec(monkeypatch, argv=("--local-sign",), security_run=security)
     message = str(caught.value)
     if case == "multiple":
-        assert message == (
-            "Multiple valid Apple Development signing identities found. "
-            "Use another build label and select one explicitly."
-        )
+        assert "Multiple valid Apple Development signing identities found" in message
+        assert "git config --local styleai.developmentIdentity" in message
     else:
         assert message == (
             "No valid Apple Development signing identity found in macOS Keychain. "
@@ -949,6 +1018,50 @@ def test_local_sign_spec_rejects_missing_or_ambiguous_identity(
     captured = capsys.readouterr()
     assert first_hash not in message + captured.out + captured.err
     assert second_hash not in message + captured.out + captured.err
+
+
+def test_local_sign_uses_configured_fingerprint_even_with_identical_names(monkeypatch):
+    chosen = "A" * 40
+    other = "B" * 40
+
+    def security(command, **kwargs):
+        _assert_keychain_query(command, kwargs)
+        return SimpleNamespace(
+            stdout=(
+                f'  1) {other} "Apple Development: Tester (TEAM123)"\n'
+                f'  2) {chosen} "Apple Development: Tester (TEAM123)"\n'
+            )
+        )
+
+    exe = _run_signing_spec(
+        monkeypatch,
+        argv=("--local-sign",),
+        identity=chosen.lower(),
+        security_run=security,
+    )
+    assert exe[0]["codesign_identity"] == chosen
+
+
+@pytest.mark.parametrize("configured", ["A" * 6, "B" * 40, "C" * 40, "D" * 40])
+def test_local_sign_never_falls_back_from_invalid_preference(monkeypatch, configured):
+    def security(command, **kwargs):
+        _assert_keychain_query(command, kwargs)
+        return SimpleNamespace(
+            stdout=(
+                f'  1) {"A" * 40} "Apple Development: Tester (TEAM123)"\n'
+                f'  2) {"B" * 40} "Developer ID Application: Tester (TEAM123)"\n'
+                f'  3) {"C" * 40} "Apple Development: Old (TEAM123)" (CSSMERR_TP_CERT_REVOKED)\n'
+            )
+        )
+
+    with pytest.raises(SystemExit, match="configured signing fingerprint") as caught:
+        _run_signing_spec(
+            monkeypatch,
+            argv=("--local-sign",),
+            identity=configured,
+            security_run=security,
+        )
+    assert configured not in str(caught.value)
 
 
 @pytest.mark.parametrize("failure", ["os_error", "nonzero"])

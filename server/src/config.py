@@ -222,7 +222,7 @@ All results should be generated in {language}."""
 # --- Local LLM Provider Configuration ---
 
 # Default provider selection (can be overridden per request)
-DEFAULT_METADATA_PROVIDER = "ollama"
+DEFAULT_METADATA_PROVIDER = "bundled"
 
 # Metadata Generation Settings
 DEFAULT_METADATA_LANGUAGE = "English"
@@ -238,15 +238,6 @@ DEFAULT_KEYWORD_CATEGORIES = [
     "Technical",
     "Composition",
 ]
-
-LMSTUDIO_HOST = "localhost:1234"
-LMSTUDIO_CONTEXT_LENGTH = _positive_env_int("STYLEAI_LMSTUDIO_CONTEXT_LENGTH", 8192)
-LMSTUDIO_IDLE_TTL_SECONDS = _positive_env_int("STYLEAI_LMSTUDIO_IDLE_TTL", 600)
-OLLAMA_BASE_URL = "http://localhost:11434"
-AX_ENGINE_BASE_URL = "http://127.0.0.1:31418"
-AX_ENGINE_MODEL_ROOT = os.environ.get(
-    "STYLEAI_AX_ENGINE_MODEL_ROOT", "/Volumes/Thunderbolt/Models"
-)
 
 
 # --- Logger Setup ---

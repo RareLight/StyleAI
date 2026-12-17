@@ -1,5 +1,8 @@
 # Local Model Discovery and Display Labels Implementation Checklist
 
+> Historical checklist. The runtime-specific integrations have been retired.
+> See [current model setup](wiki/Help-Choosing-AI-Model.md).
+
 This checklist covers richer local-model labels for Lightroom's metadata-model
 selectors. The callable provider/model key remains distinct from its
 user-facing label so publisher and quantization details never alter inference

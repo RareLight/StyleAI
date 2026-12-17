@@ -4,6 +4,7 @@ Defaults.defaultTopLevelKeyword = "StyleAI"
 
 Defaults.defaultPromptName = "Default"
 
+-- Legacy keyword roots identify existing catalog data, independent of model support.
 Defaults.defaultTopLevelKeywords = {
 	"StyleAI",
 	"Ollama",
@@ -21,15 +22,11 @@ Defaults.defaultKeywordAliases = false
 
 Defaults.defaultTemperature = 0.1
 
-Defaults.defaultMetadataProvider = "ollama"
+Defaults.defaultMetadataProvider = "bundled"
 Defaults.metadataProviderItems = {
+	{ title = LOC("$$$/StyleAI/Models/BuiltIn=StyleAI · Built-in llama.cpp"), value = "bundled" },
+	{ title = LOC("$$$/StyleAI/Models/Custom=Local OpenAI-compatible API (advanced)"), value = "custom" },
 	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled"), value = "disabled" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderOllama=Ollama"), value = "ollama" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderLmStudio=LM Studio"), value = "lmstudio" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderAxEngine=AX Engine"), value = "axengine" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderLlamaCpp=llama.cpp"), value = "llamacpp" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderMlxVlm=MLX-VLM"), value = "mlxvlm" },
-	{ title = LOC("$$$/StyleAI/PluginInfo/ProviderUnsloth=Unsloth Desktop"), value = "unsloth" },
 }
 
 Defaults.defaultKeywordCategories = {
@@ -126,9 +123,8 @@ Defaults.credits = {
 	{ name = "NumPy", author = "NumPy Developers", url = "https://numpy.org/" },
 	{ name = "Pandas", author = "Pandas Development Team", url = "https://pandas.pydata.org/" },
 	{ name = "Transformers", author = "Hugging Face", url = "https://huggingface.co/transformers/" },
-	{ name = "Ollama SDK", author = "Ollama", url = "https://github.com/ollama/ollama-python" },
-	{ name = "LM Studio SDK", author = "LM Studio", url = "https://lmstudio.ai/" },
-	{ name = "AX Engine", author = "DEFAI Private Limited", url = "https://github.com/defai-digital/ax-engine" },
+	{ name = "llama.cpp", author = "ggml", url = "https://github.com/ggml-org/llama.cpp" },
+	{ name = "llama-cpp-python", author = "Andrei Betlen", url = "https://github.com/abetlen/llama-cpp-python" },
 	{ name = "Scikit-learn", author = "scikit-learn developers", url = "https://scikit-learn.org/" },
 	{ name = "Psutil", author = "Giampaolo Rodola", url = "https://github.com/giampaolo/psutil" },
 	{ name = "Requests", author = "Kenneth Reitz & Contributors", url = "https://requests.readthedocs.io/" },

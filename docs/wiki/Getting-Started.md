@@ -14,17 +14,26 @@ Source developers should instead run `bash scripts/setup-local-uv-env.sh`, add
 
 ## Configure local models
 
-In Plug-in Manager, select StyleAI and choose **Configure Local Models...** to
+In Plug-in Manager, select StyleAI and choose **Manage Local Models…** to
 check the service and install SigLIP2. Its full snapshot is about 9.1 GB; allow
 at least 12 GB free on the model-cache drive. SigLIP2 is required for visual
 analysis, training, recommendations, and learned editing. **Learn From My Edits**
 also needs [ExifTool](https://exiftool.org/) to extract embedded RAW previews;
 it is not included in the release ZIP.
 
-To generate keywords, titles, captions, or alt text, return to **Status & Setup →
-Local metadata API** and choose Ollama, LM Studio, or AX Engine. For AX Engine,
-set the **AX model folder** in that same section. The metadata model list uses
-the selected provider; the setup wizard does not list models.
+Under **Photo metadata (optional)**, choose a source for captions, titles,
+alt text and keywords. Click **Save** to apply your selection.
+
+- **StyleAI · Built-in llama.cpp** runs inside StyleAI. Select a model and
+  click **Download** if the matching files are missing from the cache.
+- **Local OpenAI-compatible API (advanced)** shows the API base URL,
+  Model ID and optional key. Use **Test connection** to check that the
+  server can describe a sample image. No catalog photo is used.
+- **Disabled** leaves search and learned editing available.
+
+Previous app-specific selections become **Disabled** on upgrade. See
+[Choosing a Local Metadata Model](Help-Choosing-AI-Model) for disk space,
+server requirements and instructions for changing a saved key.
 
 Developers can pre-cache SigLIP2 from `server/`:
 

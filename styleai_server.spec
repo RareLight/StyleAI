@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from PyInstaller.utils.hooks import copy_metadata, collect_data_files
+from PyInstaller.utils.hooks import copy_metadata, collect_data_files, collect_dynamic_libs
 
 codesign_identity = os.environ.get('STYLEAI_MACOS_CODESIGN_IDENTITY') or None
 if '--local-sign' in sys.argv[1:]:
@@ -24,12 +24,22 @@ if '--local-sign' in sys.argv[1:]:
     )
     if not identities:
         raise SystemExit('No valid Apple Development signing identity found in macOS Keychain. Create one in Xcode and retry.')
-    if len(identities) != 1:
-        raise SystemExit('Multiple valid Apple Development signing identities found. Use another build label and select one explicitly.')
-    codesign_identity = identities[0]
+    if codesign_identity:
+        if codesign_identity.upper() not in {identity.upper() for identity in identities}:
+            raise SystemExit('The configured signing fingerprint does not match a valid Apple Development identity. Check git config --local styleai.developmentIdentity.')
+        codesign_identity = codesign_identity.upper()
+    elif len(identities) == 1:
+        codesign_identity = identities[0]
+    else:
+        raise SystemExit('Multiple valid Apple Development signing identities found. Run security find-identity -v -p codesigning, then git config --local styleai.developmentIdentity FINGERPRINT.')
 
 # Collect package data and metadata needed by the frozen runtime.
 datas = collect_data_files('open_clip')
+datas += copy_metadata('llama-cpp-python')
+datas += [('server/llama.cpp-LICENSE.txt', 'licenses')]
+llama_binaries = collect_dynamic_libs('llama_cpp')
+if not llama_binaries:
+    raise SystemExit('Missing bundled llama.cpp libraries')
 datas += [('server/src/migrations/versions/*.py', 'migrations/versions')]
 datas += copy_metadata('tqdm')
 datas += copy_metadata('transformers')
@@ -53,7 +63,7 @@ datas += copy_metadata('scikit-learn')
 a = Analysis(
     ['server/src/styleai_server.py'],
     pathex=['server/src'],
-    binaries=[],
+    binaries=llama_binaries,
     datas=datas,
     hiddenimports=['chromadb.telemetry.product.posthog', 'chromadb', 'chromadb.api.rust', 'torch', 'torchvision', 'PIL._imaging', 'scipy', 'scipy.special', 'sklearn', 'sklearn.utils._param_validation'],
     hookspath=[],

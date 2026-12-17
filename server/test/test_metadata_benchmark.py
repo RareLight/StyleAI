@@ -2,9 +2,11 @@ import base64
 import io
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from providers.base import MetadataGenerationResponse
+from services.metadata import AnalysisService
 from services.metadata_benchmark import (
     calculate_contract_metrics,
     inspect_proxy,
@@ -22,7 +24,7 @@ def _jpeg_bytes(color=(20, 40, 60)):
 
 def _options():
     return {
-        "provider": "ollama",
+        "provider": "bundled",
         "model": "vision:test",
         "language": "English",
         "temperature": 0.1,
@@ -51,8 +53,8 @@ def test_inspect_proxy_returns_reproducible_non_pixel_provenance():
 
 def test_benchmark_service_returns_outputs_without_index_service(mocker):
     analysis = mocker.Mock()
-    analysis.providers = {"ollama": object()}
-    analysis.get_active_provider.return_value = "ollama"
+    analysis.providers = {"bundled": object()}
+    analysis.get_active_provider.return_value = "bundled"
     analysis.generate_metadata_single.return_value = MetadataGenerationResponse(
         uuid="photo-1",
         success=True,
@@ -149,8 +151,8 @@ def test_contract_metrics_are_separate_deterministic_output_checks():
 
 def test_benchmark_service_publishes_each_item_before_inference(mocker):
     analysis = mocker.Mock()
-    analysis.providers = {"ollama": object()}
-    analysis.get_active_provider.return_value = "ollama"
+    analysis.providers = {"bundled": object()}
+    analysis.get_active_provider.return_value = "bundled"
     analysis.generate_metadata_single.return_value = MetadataGenerationResponse(
         uuid="photo", success=True
     )
@@ -186,8 +188,8 @@ def test_benchmark_service_honors_scoped_cancellation():
             ],
             _options(),
             analysis_service=SimpleNamespace(
-                providers={"ollama": object()},
-                get_active_provider=lambda: "ollama",
+                providers={"bundled": object()},
+                get_active_provider=lambda: "bundled",
             ),
             cancel_signal=cancel_signal,
         )
@@ -198,7 +200,7 @@ def test_benchmark_service_honors_scoped_cancellation():
 
 
 def test_benchmark_service_does_not_fallback_to_another_provider():
-    analysis = SimpleNamespace(providers={"lmstudio": object()})
+    analysis = SimpleNamespace(providers={"custom": object()})
 
     try:
         run_benchmark_batch([], _options(), analysis_service=analysis)
@@ -208,14 +210,24 @@ def test_benchmark_service_does_not_fallback_to_another_provider():
         raise AssertionError("benchmark accepted an unavailable provider")
 
 
-def test_benchmark_route_returns_standard_non_persisting_results(mocker):
+@pytest.fixture
+def bundled_selected(mocker):
+    """Benchmark requests must match the user's explicit runtime selection."""
+    service = AnalysisService()
+    service.set_active_provider("bundled")
+    mocker.patch("routes.metadata_benchmark.get_analysis_service", return_value=service)
+
+
+def test_benchmark_route_returns_standard_non_persisting_results(
+    mocker, bundled_selected
+):
     app.config["TESTING"] = True
     generated = [
         {
             "photo_id": "photo-1",
             "filename": "one.jpg",
             "status": "succeeded",
-            "provider": "ollama",
+            "provider": "bundled",
             "model": "vision:test",
             "proxy": {"sha256": "a" * 64, "byte_count": 10},
             "keywords": ["Dog"],
@@ -244,7 +256,7 @@ def test_benchmark_route_returns_standard_non_persisting_results(mocker):
                         "filename": "one.jpg",
                         "image": payload,
                         "options": {
-                            "provider": "lmstudio",
+                            "provider": "custom",
                             "model": "wrong-model",
                             "user_context": "snowy trail",
                         },
@@ -267,12 +279,14 @@ def test_benchmark_route_returns_standard_non_persisting_results(mocker):
     decoded_item = run.call_args.args[0][0]
     assert decoded_item["source_photo_id"] == "stable-photo-1"
     assert decoded_item["decode_ms"] >= 0
-    assert decoded_item["options"]["provider"] == "ollama"
+    assert decoded_item["options"]["provider"] == "bundled"
     assert decoded_item["options"]["model"] == "vision:test"
     assert decoded_item["options"]["user_context"] == "snowy trail"
 
 
-def test_operation_backed_route_persists_status_but_not_generated_metadata(mocker):
+def test_operation_backed_route_persists_status_but_not_generated_metadata(
+    mocker, bundled_selected
+):
     app.config["TESTING"] = True
     payload = base64.b64encode(_jpeg_bytes()).decode("ascii")
     result = {
@@ -280,7 +294,7 @@ def test_operation_backed_route_persists_status_but_not_generated_metadata(mocke
         "source_photo_id": "stable-1",
         "filename": "one.jpg",
         "status": "succeeded",
-        "provider": "ollama",
+        "provider": "bundled",
         "model": "vision:test",
         "proxy": {"sha256": "a" * 64, "byte_count": 10},
         "keywords": ["Private Output"],
@@ -357,7 +371,9 @@ def test_operation_backed_route_persists_status_but_not_generated_metadata(mocke
     assert "Private Output" in response.get_data(as_text=True)
 
 
-def test_benchmark_route_rejects_duplicate_photos_and_oversized_batches(mocker):
+def test_benchmark_route_rejects_duplicate_photos_and_oversized_batches(
+    mocker, bundled_selected
+):
     app.config["TESTING"] = True
     payload = base64.b64encode(_jpeg_bytes()).decode("ascii")
     task = {"photo_id": "same", "filename": "one.jpg", "image": payload}
@@ -385,7 +401,9 @@ def test_benchmark_route_rejects_duplicate_photos_and_oversized_batches(mocker):
     assert "limited to 12" in oversized.get_json()["error"]
 
 
-def test_benchmark_ignores_legacy_decoding_options_and_requests_thumbnail(mocker):
+def test_benchmark_ignores_legacy_decoding_options_and_requests_thumbnail(
+    mocker, bundled_selected
+):
     run = mocker.patch("routes.metadata_benchmark.run_benchmark_batch", return_value=[])
     legacy = {
         "benchmark_variant": "speculative",
@@ -412,8 +430,8 @@ def test_benchmark_ignores_legacy_decoding_options_and_requests_thumbnail(mocker
 
 def test_requested_thumbnail_uses_own_proxy_without_exif_or_input_changes(mocker):
     analysis = mocker.Mock()
-    analysis.providers = {"ollama": object()}
-    analysis.get_active_provider.return_value = "ollama"
+    analysis.providers = {"bundled": object()}
+    analysis.get_active_provider.return_value = "bundled"
     analysis.generate_metadata_single.return_value = MetadataGenerationResponse(
         uuid="photo", success=True
     )
@@ -443,8 +461,8 @@ def test_requested_thumbnail_uses_own_proxy_without_exif_or_input_changes(mocker
 
 def test_preview_error_preserves_metadata_and_inference_time(mocker):
     service = mocker.Mock()
-    service.providers = {"ollama": object()}
-    service.get_active_provider.return_value = "ollama"
+    service.providers = {"bundled": object()}
+    service.get_active_provider.return_value = "bundled"
     service.generate_metadata_single.return_value = MetadataGenerationResponse(
         uuid="photo", success=True, caption="Still available"
     )

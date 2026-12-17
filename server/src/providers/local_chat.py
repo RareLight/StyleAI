@@ -2,104 +2,38 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import cache
+import hashlib
+import re
 import json
 import time
-from typing import Any, Literal
+from typing import Any
 
 import requests
 
-from config import DEFAULT_MAX_TOKENS, logger
+from config import logger
 from .base import LLMProviderBase, MetadataGenerationRequest, MetadataGenerationResponse
 
 
-class LocalChatProvider(LLMProviderBase):
-    _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+class ChatCompletionProvider(LLMProviderBase):
+    def _runtime_options(self, request):
+        # A user-managed API owns all sampling, context and output defaults.
+        return {}
 
-    def __init__(self, name: str, base_url: str):
-        super().__init__()
-        self.provider_name = name
-        self.base_url = base_url
-        self.timeout = (5.0, 720.0)
-        self.session = requests.Session()
-        self.session.trust_env = False
-
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        timeout: tuple[float, float] | float | None = None,
-    ) -> dict[str, Any]:
-        response = self.session.request(
-            method,
-            f"{self.base_url}{path}",
-            json=payload,
-            timeout=timeout or self.timeout,
-            allow_redirects=False,
-            stream=True,
-            headers={"Accept": "application/json"},
-        )
-        if 300 <= response.status_code < 400:
-            response.close()
-            raise RuntimeError(
-                f"{self.provider_name} attempted an unsupported redirect"
-            )
-
-        chunks: list[bytes] = []
-        size = 0
-        try:
-            for chunk in response.iter_content(chunk_size=64 * 1024):
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if size > self._MAX_RESPONSE_BYTES:
-                    raise RuntimeError(
-                        f"{self.provider_name} response exceeded the safety limit"
-                    )
-                chunks.append(chunk)
-        finally:
-            response.close()
-
-        body = b"".join(chunks)
-        if response.status_code >= 400:
-            detail = ""
-            try:
-                error_payload = json.loads(body.decode("utf-8"))
-                error = (
-                    error_payload.get("error")
-                    if isinstance(error_payload, dict)
-                    else None
-                )
-                if isinstance(error, dict):
-                    detail = str(error.get("message") or error.get("type") or "")
-                elif error:
-                    detail = str(error)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                pass
-            suffix = f": {detail[:500]}" if detail else ""
-            raise RuntimeError(
-                f"{self.provider_name} HTTP {response.status_code}{suffix}"
-            )
-
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"{self.provider_name} returned invalid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise RuntimeError(
-                f"{self.provider_name} returned an invalid response envelope"
-            )
-        return parsed
+    def _complete(self, payload):
+        raise NotImplementedError
 
     def _response_format(self, request):
-        return {"type": "json_object"}
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "photo_metadata",
+                "schema": self._prepare_response_structure(request),
+            },
+        }
 
     def _resolve_model(self, model: str) -> str:
         if model not in self.list_available_models():
-            raise ValueError(f"Select an available {self.provider_name} vision model")
+            raise ValueError(f"Select an available model for {self.provider_name}")
         return model
 
     def generate_metadata(
@@ -129,13 +63,10 @@ class LocalChatProvider(LLMProviderBase):
                         ],
                     },
                 ],
-                "temperature": request.temperature,
-                "top_p": 0.9,
-                "max_tokens": request.max_tokens or DEFAULT_MAX_TOKENS,
-                "stream": False,
+                **self._runtime_options(request),
                 "response_format": self._response_format(request),
             }
-            result = self._request_json("POST", "/v1/chat/completions", payload=payload)
+            result = self._complete(payload)
             choices = result.get("choices")
             if not isinstance(choices, list) or not choices:
                 raise RuntimeError(
@@ -160,12 +91,6 @@ class LocalChatProvider(LLMProviderBase):
             usage = result.get("usage")
             usage = usage if isinstance(usage, dict) else {}
             timing = {"provider_total_ms": (time.perf_counter() - started) * 1000.0}
-            ax_metadata = result.get("ax_engine")
-            inference = (
-                {"ax_engine": dict(ax_metadata)}
-                if isinstance(ax_metadata, dict)
-                else None
-            )
             return MetadataGenerationResponse(
                 uuid=request.uuid,
                 success=True,
@@ -176,7 +101,7 @@ class LocalChatProvider(LLMProviderBase):
                 input_tokens=int(usage.get("prompt_tokens") or 0),
                 output_tokens=int(usage.get("completion_tokens") or 0),
                 timing=timing,
-                inference=inference,
+                inference={"vision_input_present": True},
             )
         except ValueError as exc:
             logger.error(
@@ -199,117 +124,121 @@ class LocalChatProvider(LLMProviderBase):
             )
 
 
-@dataclass(frozen=True)
-class ChatRuntime:
-    """OpenAI chat transport is shared. Model catalog capabilities vary by server."""
+class LocalChatProvider(ChatCompletionProvider):
+    """One explicitly configured loopback endpoint. Never enumerate or load models."""
 
-    label: str
-    port: int
-    loaded_only: bool = False
-    local_owner: str | None = None
-    missing_modalities: Literal[
-        "exclude", "preloaded", "single_props", "matched_props"
-    ] = "exclude"
+    _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
-    def admits_card(self, card: dict) -> bool:
-        model_id = card.get("id")
-        if not isinstance(model_id, str) or not model_id.strip():
-            return False
-        if self.loaded_only and card.get("loaded") is not True:
-            return False
-        if self.local_owner:
-            return (
-                card.get("owned_by") == self.local_owner
-                and not model_id.strip().lower().startswith("external::")
-                and not card.get("alias_for")
-                and card.get("task") in (None, "chat", "image-text-to-text")
+    def __init__(self, base_url: str, model_id: str, api_key: str = ""):
+        super().__init__()
+        self.provider_name = "Local OpenAI-compatible API"
+        self.base_url = self._normalize_url(base_url)
+        if not isinstance(model_id, str) or not re.fullmatch(
+            r"[^\s\x00-\x1f\x7f]{1,512}", model_id.strip()
+        ):
+            raise ValueError("Enter the exact model ID used by your server")
+        self.model_id = model_id.strip()
+        if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]{0,4096}", api_key):
+            raise ValueError("Enter the API key without spaces or the Bearer prefix")
+        self._api_key = api_key
+        # A queued request must never follow a new endpoint, even for the same ID.
+        digest = hashlib.sha256(self.base_url.encode()).hexdigest()[:24]
+        self.key = f"{digest}:{self.model_id}"
+        self.timeout = (5.0, 720.0)
+        self.session = requests.Session()
+        self.session.trust_env = False
+
+    @staticmethod
+    def _normalize_url(value):
+        # Reconstruct the authority from literals. No DNS, credentials, query
+        # parameters, escaped characters, traversal or arbitrary destinations.
+        match = re.fullmatch(
+            r"http://(127[.]0[.]0[.]1|localhost|\[::1\]):([0-9]{1,5})((?:/[a-zA-Z0-9._~-]+)*)/?",
+            value.strip() if isinstance(value, str) else "",
+            re.IGNORECASE | re.ASCII,
+        )
+        if not match:
+            raise ValueError(
+                "Use a local HTTP base URL such as http://127.0.0.1:8080/v1"
             )
+        host, port, path = match.groups()
+        port = int(port)
+        if (
+            not 1 <= port <= 65535
+            or port == 19819
+            or any(part in (".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("Invalid local inference port or API path")
+        host = "[::1]" if host == "[::1]" else "127.0.0.1"
+        path = path.removesuffix("/chat/completions") if path else "/v1"
+        return f"http://{host}:{port}{path}"
+
+    def list_available_model_details(self):
+        return [
+            {"key": self.key, "label": self.model_id, "display_name": self.model_id}
+        ]
+
+    def list_available_models(self):
+        return [self.key]
+
+    def is_available(self):
+        # Configured only. A real probe requires the user's explicit Test action.
         return True
 
+    def _resolve_model(self, model):
+        super()._resolve_model(model)
+        return self.model_id
 
-LOCAL_CHAT_SERVERS = {
-    "llamacpp": ChatRuntime("llama.cpp", 8080, missing_modalities="single_props"),
-    "mlxvlm": ChatRuntime(
-        "MLX-VLM", 8081, loaded_only=True, missing_modalities="preloaded"
-    ),
-    "unsloth": ChatRuntime(
-        "Unsloth Desktop",
-        8888,
-        loaded_only=True,
-        local_owner="unsloth-studio",
-        missing_modalities="matched_props",
-    ),
-}
-
-
-class ExternalVisionProvider(LocalChatProvider):
-    """A user-managed runtime. StyleAI never starts it or loads arbitrary model IDs."""
-
-    def __init__(self, provider: str):
-        self.runtime = LOCAL_CHAT_SERVERS[provider]
-        super().__init__(
-            self.runtime.label,
-            f"http://127.0.0.1:{self.runtime.port}",
+    def _complete(self, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {"Accept": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        response = self.session.request(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            json=payload,
+            timeout=self.timeout,
+            allow_redirects=False,
+            stream=True,
+            headers=headers,
         )
+        if 300 <= response.status_code < 400:
+            response.close()
+            raise RuntimeError(
+                f"{self.provider_name} attempted an unsupported redirect"
+            )
+        if response.status_code in (401, 403):
+            response.close()
+            raise RuntimeError(
+                f"{self.provider_name} HTTP {response.status_code}. Check your API key and model access."
+            )
 
-    def is_available(self) -> bool:
+        chunks: list[bytes] = []
+        size = 0
         try:
-            return isinstance(self._catalog().get("data"), list)
-        except (requests.RequestException, ValueError, RuntimeError):
-            return False
-
-    def _catalog(self):
-        return self._request_json("GET", "/v1/models", timeout=(2.0, 5.0))
-
-    def list_available_models(self) -> list[str]:
-        cards = self._catalog().get("data")
-        if not isinstance(cards, list):
-            return []
-
-        @cache
-        def props():
-            return self._request_json("GET", "/props", timeout=(2.0, 5.0))
-
-        models = []
-        for card in cards:
-            if not isinstance(card, dict) or not self.runtime.admits_card(card):
-                continue
-            architecture = card.get("architecture", {})
-            if not isinstance(architecture, dict):
-                continue
-            outputs = architecture.get("output_modalities")
-            if outputs is not None and not (
-                isinstance(outputs, list) and "text" in outputs
-            ):
-                continue
-            inputs = architecture.get("input_modalities")
-            if inputs is not None:
-                vision = isinstance(inputs, list) and "image" in inputs
-            else:
-                fallback = self.runtime.missing_modalities
-                vision = fallback == "preloaded"
-                if (
-                    fallback == "single_props" and len(cards) == 1
-                ) or fallback == "matched_props":
-                    info = props()
-                    modalities = info.get("modalities")
-                    vision = (
-                        isinstance(modalities, dict)
-                        and modalities.get("vision") is True
-                        and (
-                            fallback == "single_props"
-                            or info.get("model_path") == card["id"]
-                        )
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > self._MAX_RESPONSE_BYTES:
+                    raise RuntimeError(
+                        f"{self.provider_name} response exceeded the safety limit"
                     )
-            if vision and card["id"] not in models:
-                models.append(card["id"])
-        return models
+                chunks.append(chunk)
+        finally:
+            response.close()
 
-    def _response_format(self, request):
-        return {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "photo_metadata",
-                "schema": self._prepare_response_structure(request),
-            },
-        }
+        body = b"".join(chunks)
+        if response.status_code >= 400:
+            # Servers can echo prompts and image data in error bodies.
+            raise RuntimeError(f"{self.provider_name} HTTP {response.status_code}")
+
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"{self.provider_name} returned invalid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(
+                f"{self.provider_name} returned an invalid response envelope"
+            )
+        return parsed

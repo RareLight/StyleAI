@@ -22,7 +22,7 @@ def test_metadata_benchmark_is_an_allowed_operation_kind(mocker):
             "/operations",
             json={
                 "kind": "metadata_benchmark",
-                "item_ids": ["ollama::model::photo-1"],
+                "item_ids": ["bundled::model::photo-1"],
                 "coalesce": False,
             },
         )

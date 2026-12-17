@@ -62,14 +62,14 @@ def test_version_returns_backend_version(client, mocker):
 def test_models_returns_enriched_descriptors(client, mocker):
     analysis = MagicMock()
     analysis.get_available_models.return_value = {
-        "lmstudio": [
+        "custom": [
             {
                 "key": "publisher/model@q4_k_m",
                 "label": "Model — Q4_K_M · GGUF · publisher",
             }
         ]
     }
-    analysis.get_active_provider.return_value = "lmstudio"
+    analysis.get_active_provider.return_value = "custom"
     mocker.patch("routes.server.get_analysis_service", return_value=analysis)
 
     response = client.get("/models")
@@ -77,45 +77,51 @@ def test_models_returns_enriched_descriptors(client, mocker):
     assert response.status_code == 200
     assert response.get_json()["results"] == {
         "models": {
-            "lmstudio": [
+            "custom": [
                 {
                     "key": "publisher/model@q4_k_m",
                     "label": "Model — Q4_K_M · GGUF · publisher",
                 }
             ]
         },
-        "active_provider": "lmstudio",
+        "active_provider": "custom",
     }
 
 
 def test_models_post_sets_and_filters_to_requested_provider(client, mocker):
     analysis = MagicMock()
-    analysis.get_available_models.return_value = {"ollama": []}
-    analysis.get_active_provider.return_value = "ollama"
+    analysis.get_available_models.return_value = {"bundled": []}
+    analysis.get_active_provider.return_value = "bundled"
+    analysis.set_active_provider.return_value = None
     mocker.patch("routes.server.get_analysis_service", return_value=analysis)
 
-    response = client.post("/models", json={"provider": "ollama"})
+    response = client.post("/models", json={"provider": "bundled"})
 
     assert response.status_code == 200
-    analysis.set_active_provider.assert_called_once_with("ollama", ax_model_root=None)
-    assert response.get_json()["results"]["active_provider"] == "ollama"
+    analysis.set_active_provider.assert_called_once_with(
+        "bundled", base_url=None, model_id=None
+    )
+    assert response.get_json()["results"]["active_provider"] == "bundled"
 
 
 def test_metadata_provider_endpoint_sets_active_provider(client, mocker):
     analysis = MagicMock()
-    analysis.get_active_provider.return_value = "axengine"
+    analysis.get_active_provider.return_value = "bundled"
+    analysis.set_active_provider.return_value = None
     mocker.patch("routes.server.get_analysis_service", return_value=analysis)
 
-    response = client.post("/metadata/provider", json={"provider": "axengine"})
+    response = client.post("/metadata/provider", json={"provider": "bundled"})
 
     assert response.status_code == 200
-    analysis.set_active_provider.assert_called_once_with("axengine", ax_model_root=None)
+    analysis.set_active_provider.assert_called_once_with(
+        "bundled", base_url=None, model_id=None
+    )
     catalog = response.get_json()["results"]
-    assert catalog["active_provider"] == "axengine"
+    assert catalog["active_provider"] == "bundled"
     assert {i["value"] for i in catalog["provider_items"]} == set(
         catalog["supported_providers"]
     )
-    assert {"value": "unsloth", "title": "Unsloth Desktop"} in catalog["provider_items"]
+    assert set(catalog["supported_providers"]) == {"disabled", "bundled", "custom"}
 
 
 def test_metadata_provider_endpoint_rejects_invalid_provider(client, mocker):

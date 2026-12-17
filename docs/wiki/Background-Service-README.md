@@ -10,11 +10,15 @@ plug-in.
 - ChromaDB for isolated visual-index and edit-training embeddings
 - SQLite plus versioned joblib artifacts for transactional policy state
 - scikit-learn/NumPy for conditional policy fitting and evaluation
-- Ollama and LM Studio adapters for optional local metadata generation
+- Bundled llama.cpp and a manual loopback API for optional metadata generation
 
 ## HTTP surface
 
-- `/initialize`, `/health`, `/version`, `/models`: catalog binding and status
+- `/initialize`, `/health`, `/version` for catalog binding and status
+- `/metadata/provider` and `/models` for active source selection and model listing
+- `/models/preview` for offline checks, `/models/download` for bundled model
+  installation and progress, and `/models/test` for an explicit sample request
+  to the local API
 - `/operations*`: durable jobs, per-photo state, completion, and cancellation
 - `/index*`, `/metadata/generate_batch`: visual analysis and metadata
 - `/training*`: training-example mutation and inspection

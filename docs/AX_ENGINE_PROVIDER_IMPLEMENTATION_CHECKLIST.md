@@ -1,5 +1,8 @@
 # AX Engine Local Provider Implementation Checklist
 
+> Historical checklist. The runtime-specific integrations have been retired.
+> See [current model setup](wiki/Help-Choosing-AI-Model.md).
+
 This checklist covers an explicit third local metadata provider backed by an
 optional, locally installed AX Engine runtime. StyleAI may attach to an existing
 loopback instance or launch and manage an instance itself. It preserves StyleAI's

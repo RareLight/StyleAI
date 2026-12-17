@@ -116,7 +116,7 @@ function OnboardingWizard.show()
 				}),
 
 				f:group_box({
-					title = LOC("$$$/StyleAI/Onboarding/Step2Title=Install the Vision Model (Required)"),
+					title = LOC("$$$/StyleAI/Onboarding/Step2Title=Install SigLIP2 for Search and Editing (Required)"),
 					fill_horizontal = 1,
 					UIFactory.HelpText(f, {
 						title = LOC(
@@ -177,32 +177,17 @@ function OnboardingWizard.show()
 					fill_horizontal = 1,
 					UIFactory.HelpText(f, {
 						title = LOC(
-							"$$$/StyleAI/Onboarding/Step3Desc=For generated metadata, choose your local runtime under Local metadata API in Plug-in Manager. For AX Engine, set the AX model folder there."
+							"$$$/StyleAI/Models/Intro=Choose a built-in model or connect a local app to generate keywords, captions, titles and alt text."
 						),
 					}),
-					f:spacer({ height = 10 }),
-					f:row({
-						fill_horizontal = 1,
-						f:push_button({
-							title = LOC("$$$/StyleAI/PluginInfoDialogSections/OllamaSetup=Setup Ollama"),
-							tooltip = LOC(
-								"$$$/StyleAI/PluginInfo/OllamaTooltip=Opens the setup guide for Ollama integration."
-							),
-							action = function(button)
-								LrHttp.openUrlInBrowser("https://github.com/RareLight/StyleAI/wiki/Help-Ollama-Setup")
-							end,
-						}),
-						f:push_button({
-							title = LOC("$$$/StyleAI/PluginInfo/SetupLmStudio=Setup LM Studio"),
-							tooltip = LOC(
-								"$$$/StyleAI/PluginInfo/LmStudioTooltip=Opens the setup guide for LM Studio integration."
-							),
-							action = function(button)
-								LrHttp.openUrlInBrowser(
-									"https://github.com/RareLight/StyleAI/wiki/Help-LM-Studio-Setup"
-								)
-							end,
-						}),
+					f:push_button({
+						title = LOC("$$$/StyleAI/Models/Manage=Manage Local Models…"),
+						enabled = bind({ key = "backendRunning", transform = function(v) return v == true end }),
+						action = function()
+							require("LocalModels").show(function()
+								propertyTable.clipReady = SearchIndexAPI.isClipReady()
+							end)
+						end,
 					}),
 				}),
 

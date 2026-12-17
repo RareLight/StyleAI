@@ -2,8 +2,9 @@
 
 StyleAI is a local-first Lightroom Classic assistant that learns editing
 decisions, applies high-confidence absolute Develop targets, builds a local
-visual index, and optionally generates metadata with a local vision-language
-model.
+visual index, and optionally describes existing photos with captions, titles,
+alt text and keywords. [Choose a local model](Help-Choosing-AI-Model) to
+enable these text descriptions.
 
 ## User guides
 
@@ -11,8 +12,6 @@ model.
 - [Plugin Guide](Plugin-Guide)
 - [Prepare Photos](Help-Analyze-and-Index)
 - [Choosing a Local Metadata Model](Help-Choosing-AI-Model)
-- [Ollama Setup](Help-Ollama-Setup)
-- [LM Studio Setup](Help-LM-Studio-Setup)
 - [Data, Privacy, and Security](Privacy-and-Security)
 - [Troubleshooting](Troubleshooting)
 

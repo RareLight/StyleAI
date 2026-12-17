@@ -27,7 +27,7 @@ copies. Preparing these photos first is unnecessary.
 
 ## Apply My Style
 
-Uses the local vision model and learned policies; it does not use an LLM.
+Uses SigLIP2 and learned policies; it does not use an LLM.
 Controls include scope, 50/75/100% strength, profile and HDR Off/Suggest/Auto,
 optional crop/straighten, virtual copies, and per-photo review.
 At 100%, modeled sliders reach absolute learned targets regardless of existing
@@ -91,7 +91,13 @@ evaluation-only.
 
 ## Plug-in Manager
 
-- **Status & Setup:** service, SigLIP2, and optional metadata-model readiness.
+- **Status & Setup** shows service readiness, SigLIP2 and the saved metadata
+  source. Open [Manage Local Models…](Help-Choosing-AI-Model) to install a
+  built-in model, connect to a local API or turn off photo descriptions.
+  Only the API option shows the URL, Model ID, optional masked key and
+  **Test connection**. **Configured** confirms the saved settings. Use the
+  test to check whether your server responds.
+
 - **Styles:** factual training/policy summary and access to Styles & Training.
 - **Data & Recovery:** reveal the catalog-local database, export/restore a
   validated backup, and clean records for removed photos. These maintenance

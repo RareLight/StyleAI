@@ -27,10 +27,11 @@ build and no Developer Options or Debug Options wrapper preference.
 **Benchmark Local LLM Tagging & Metadata...**
 snapshots the current photo selection before opening its dialog, creates a
 uniquely named collection under **StyleAI → Benchmarks**, prepares each proxy
-once, and runs the same bytes successively through every selected local vision
+once, and runs the same bytes successively through each selected local
 model. The dialog separates **Models & Report**, **Metadata Output**, and
-**Prompt & Sampling** and keeps the estimated call count visible. Each model
-uses provider-managed decoding with at most one optional excluded warm-up.
+**Prompt & Sampling** and keeps the estimated call count visible. Temperature
+and token controls appear for built-in models only. The custom API uses
+server defaults. Each model can have one excluded warm-up.
 Generated fields are never written to Lightroom, Chroma, or learned
 editing state. Incremental JSONL plus comparison CSV, summary CSV, manifest, and
 HTML reports are written beneath the catalog-local
@@ -70,7 +71,7 @@ activate a model and is not a production File-menu command.
 | Write to Lightroom / review | `saveDataToCatalog`, `enableValidation` | Controls catalog handoff and per-photo metadata review |
 | Append or replace generated fields | `appendMetadata` | Preserves existing metadata or replaces only generated target fields |
 | Keyword organization | hierarchy, catalog-structure, bilingual preferences | Changes generated keyword organization only |
-| Context | GPS, existing keywords, folder name, photo instructions | Sent only to the selected loopback local model |
+| Context | GPS, existing keywords, folder name, photo instructions | Used only for the selected local model |
 
 The primary Prepare Photos window remains compact. **Metadata Settings...**
 opens the generated-field, catalog-writing, local-model, prompt, and context
@@ -116,8 +117,8 @@ SigLIP inference without weakening the neutral-source contract.
 | Allow crop / straighten | Separate opt-in controls; both default off. Enabling either permits, but does not force, that action: independently learned crop/rotation applicability must reach the conservative inference gate. |
 | Burst coherence | Automatic and conservative; no permanent preference. Bounded ordered batches may show “Coherent burst edit” after temporal, visual, EXIF/source, policy, and rendering-partition checks. Every photo retains per-photo review, geometry/rendering decisions, history, receipts, and readback. Unsafe members fall back independently. |
 
-The trained workflow requires the local service and vision model, but not an
-Ollama or LM Studio metadata provider. Inference history, application events,
+The trained workflow requires the local service and SigLIP2, but no
+metadata model. Inference history, application events,
 idempotent full-strength behavior, clamps, and catalog write transactions are
 unchanged.
 
@@ -146,8 +147,13 @@ enabled only for developer evaluation with
 
 ### Plugin Manager
 
-- Status & Setup reports the background service, required vision model, and
-  optional local metadata provider without relying on color alone.
+- Status & Setup reports the background service, SigLIP2, and
+  optional metadata source without relying on color alone.
+- Manage Local Models offers built-in llama.cpp, a manually configured
+  loopback API or Disabled as mutually exclusive radio buttons. Only the
+  custom API reveals URL, model ID, masked optional key and Test connection.
+  The server controls runtime defaults. Test uses a synthetic sample. Save
+  commits validated settings. Cancel leaves the previous configuration intact.
 - Repair Background Service starts an offline service or restarts a reachable
   one; it does not delete catalog-local data.
 - The Styles summary reports factual saved-example and active-style counts.
@@ -166,7 +172,7 @@ enabled only for developer evaluation with
 - Updates retains automatic-check configuration and status; manual checks are
   launched from Help > Plug-in Extras.
 - Support reports launched from Help contain system details and available
-  StyleAI/provider logs, never the Lightroom catalog or original photos.
+  StyleAI logs, never the Lightroom catalog or original photos.
 
 ## Debug capture contract
 
@@ -177,9 +183,7 @@ a legacy audit flag without `diagnostic_mode`.
 
 The destination is created lazily on first authorized capture. Defaults use the
 platform support/state directory, retention is bounded to 50 request groups and
-512 MiB, and Clear removes only recognized StyleAI capture groups. Disabling
-Capture immediately disables when its checkbox is cleared. The former LM Studio cache write
-has been removed.
+512 MiB, and Clear removes only recognized StyleAI capture groups. Clearing the checkbox stops capture immediately.
 
 ## Preference cleanup classification
 

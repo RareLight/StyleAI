@@ -49,7 +49,7 @@ class MetadataGenerationRequest:
     language: str
 
     # LLM parameters
-    temperature: float
+    temperature: float | None
     max_tokens: int | None
 
     # System and user prompts (can override defaults)
@@ -107,7 +107,7 @@ class MetadataGenerationResponse:
 
 class LLMProviderBase(ABC):
     """
-    Abstract base class for local LLM providers (Ollama, LM Studio).
+    Abstract base class for local vision metadata providers.
     """
 
     def __init__(self):

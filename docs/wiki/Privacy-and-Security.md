@@ -4,8 +4,16 @@ StyleAI processes catalog photos and metadata on the Lightroom computer.
 
 - The backend listens only on `127.0.0.1:19819`.
 - SigLIP2 indexing and learned editing run locally.
-- Metadata generation connects only to a vision runtime on the same computer.
-- No cloud AI providers, API keys, analytics, or usage telemetry are supported.
+- Metadata generation uses bundled llama.cpp or a manually configured local
+  API. Test connection sends a synthetic sample. Configure only a trusted
+  service that processes all inputs on this computer.
+- Lightroom encrypts an optional local API key using its password store.
+  The StyleAI backend receives the key over loopback and uses it only for the
+  configured local API. Changing the URL clears the key field. Switching
+  sources retains the encrypted key for the saved URL. To remove it,
+  select the API, clear the key field and save. The key is excluded from
+  catalog jobs and backups.
+- No cloud AI providers, analytics, or usage telemetry are supported.
 - Each catalog owns an adjacent `styleai.db`; catalogs must use separate
   folders, and backup database-marker mismatches fail closed.
 

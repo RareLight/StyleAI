@@ -160,7 +160,7 @@ local function showAnalyzeAndIndexDialog(ctx)
 		-- Fallback option if no models detected from backend
 		table.insert(
 			modelItems,
-			{ title = LOC("$$$/StyleAI/TaskAiEditPhotos/NoModels=No AI models available"), value = "none" }
+			{ title = LOC("$$$/StyleAI/Models/NoModels=Choose a model in Plug-in Manager → Manage Local Models…"), value = "none" }
 		)
 	end
 	local validModelKeys = {}
@@ -189,7 +189,7 @@ local function showAnalyzeAndIndexDialog(ctx)
 	-- LLM status properties
 	local function updateLlmStatusText(properties)
 		local key = properties.modelKey
-		if not key or key == "" then
+		if not key or key == "" or key == "none" then
 			properties.llmStatusText = LOC("$$$/StyleAI/AnalyzeAndIndex/LlmStatusNone=LLM: No model selected")
 			properties.llmStatusColor = LrColor(0.8, 0, 0)
 			return
@@ -205,7 +205,10 @@ local function showAnalyzeAndIndexDialog(ctx)
 		local providers = health.llm_providers or {}
 		local status = providers[provider]
 
-		if status == "available" or status == "registered" then
+		if status == "configured" then
+			properties.llmStatusText = LOC("$$$/StyleAI/Models/Configured=Local API configured")
+			properties.llmStatusColor = LrColor(0.5, 0.5, 0.5)
+		elseif status == "available" or status == "registered" then
 			properties.llmStatusText = LOC("$$$/StyleAI/Prepare/ProviderReady=^1: Ready", string.upper(provider))
 			properties.llmStatusColor = LrColor(0, 0.8, 0)
 		elseif status == "failed" then
@@ -408,7 +411,9 @@ local function showAnalyzeAndIndexDialog(ctx)
 								labelWidth = share("prepareMetadataLabel"),
 								f:combo_box({ value = bind("language"), items = Defaults.generateLanguages }),
 							}),
-							UIFactory.FormRow(f, {
+							activeProvider == "custom" and UIFactory.HelpText(f, {
+								title = LOC("$$$/StyleAI/Models/ServerDefaults=Your local server controls sampling and output length."),
+							}) or UIFactory.FormRow(f, {
 								label = LOC("$$$/StyleAI/AnalyzeAndIndex/Temperature=Creativity:"),
 								labelWidth = share("prepareMetadataLabel"),
 								f:slider({ value = bind("temperature"), min = 0.0, max = 0.5, fill_horizontal = 1 }),
@@ -539,8 +544,8 @@ local function showAnalyzeAndIndexDialog(ctx)
 					title = bind({
 						key = "clipReady",
 						transform = function(ready)
-							return ready and LOC("$$$/StyleAI/Prepare/VisionReady=Vision model ready")
-								or LOC("$$$/StyleAI/Prepare/VisionMissing=Vision model needs setup")
+							return ready and LOC("$$$/StyleAI/Prepare/VisionReady=SigLIP2 ready")
+								or LOC("$$$/StyleAI/Prepare/VisionMissing=Set up SigLIP2")
 						end,
 					}),
 					width = 210,
@@ -695,7 +700,7 @@ local function showAnalyzeAndIndexDialog(ctx)
 			LrDialogs.message(
 				LOC("$$$/StyleAI/Prepare/NoModelTitle=Local Metadata Model Required"),
 				LOC(
-					"$$$/StyleAI/Prepare/NoModelMessage=Choose an available local vision model, or turn off metadata generation."
+					"$$$/StyleAI/Prepare/NoModelMessage=Choose an available local model or turn off metadata generation."
 				),
 				"warning"
 			)
@@ -945,7 +950,7 @@ LrTasks.startAsyncTask(function()
 			provider = providerFromKey,
 			model = modelFromKey,
 			language = props.language,
-			temperature = props.temperature,
+			temperature = providerFromKey == "bundled" and props.temperature or nil,
 			generate_keywords = props.generateKeywords,
 			generate_caption = props.generateCaption,
 			generate_title = props.generateTitle,

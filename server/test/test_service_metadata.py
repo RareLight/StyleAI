@@ -17,11 +17,7 @@ def _jpeg_bytes(color=(120, 0, 0)):
 @pytest.fixture
 def stub_providers(mocker):
     """Replace the two provider classes with mocks before AnalysisService is built."""
-    for name in (
-        "OllamaProvider",
-        "LMStudioProvider",
-        "AXEngineProvider",
-    ):
+    for name in ("BundledVisionProvider", "LocalChatProvider"):
         mock_cls = mocker.MagicMock(name=name)
         mock_instance = mock_cls.return_value
         mock_instance.is_available.return_value = True
@@ -42,22 +38,17 @@ def service(stub_providers):
     return AnalysisService(lazy_load=True)
 
 
-def test_constructor_registers_all_providers(service):
-    assert set(service.providers) == {
-        "ollama",
-        "lmstudio",
-        "axengine",
-        "llamacpp",
-        "mlxvlm",
-        "unsloth",
-    }
-    for name in ("ollama", "lmstudio", "axengine"):
-        assert service.provider_status[name] == "available"
+def test_constructor_registers_only_bundled_by_default(service):
+    assert set(service.providers) == {"bundled"}
+    assert service.provider_status["bundled"] == "registered"
+    service.providers["bundled"].is_available.assert_not_called()
 
 
 def test_available_models_returns_normalized_descriptors(service):
-    service.set_active_provider("lmstudio")
-    service.providers["lmstudio"].list_available_model_details.return_value = [
+    service.set_active_provider(
+        "custom", base_url="http://localhost:1234/v1", model_id="vision"
+    )
+    service.providers["custom"].list_available_model_details.return_value = [
         {
             "key": "publisher/model@q4_k_m",
             "label": "Model — Q4_K_M · GGUF · publisher",
@@ -67,7 +58,7 @@ def test_available_models_returns_normalized_descriptors(service):
 
     models = service.get_available_models()
 
-    assert models["lmstudio"] == [
+    assert models["custom"] == [
         {
             "key": "publisher/model@q4_k_m",
             "label": "Model — Q4_K_M · GGUF · publisher",
@@ -78,21 +69,20 @@ def test_available_models_returns_normalized_descriptors(service):
 
 def test_constructor_marks_failing_provider_as_failed(mocker):
     mocker.patch(
-        "services.metadata.OllamaProvider", side_effect=RuntimeError("ollama dead")
+        "services.metadata.BundledVisionProvider",
+        side_effect=RuntimeError("bundled dead"),
     )
-    for name in ("LMStudioProvider", "AXEngineProvider"):
-        mock_cls = mocker.MagicMock()
-        mock_cls.return_value.is_available.return_value = True
-        mocker.patch(f"services.metadata.{name}", mock_cls)
-
     from services.metadata import AnalysisService
 
     svc = AnalysisService(lazy_load=True)
-    assert "ollama" not in svc.providers
-    assert svc.provider_status["ollama"] == "failed"
-    assert "ollama dead" in svc.provider_errors["ollama"]
+    assert "bundled" not in svc.providers
+    assert svc.provider_status["bundled"] == "failed"
+    assert "bundled dead" in svc.provider_errors["bundled"]
     # Other providers still register
-    assert {"lmstudio", "axengine"}.issubset(svc.providers.keys())
+    svc.set_active_provider(
+        "custom", base_url="http://localhost:1234/v1", model_id="vision"
+    )
+    assert "custom" in svc.providers
 
 
 def test_analyze_batch_no_op_returns_none_pair(service):
@@ -179,13 +169,15 @@ def test_generate_metadata_single_rejects_provider_mismatch(service):
 
 
 def test_generate_metadata_single_does_not_fallback_when_active_unavailable(service):
-    service.set_active_provider("axengine")
-    del service.providers["axengine"]
+    service.set_active_provider(
+        "custom", base_url="http://localhost:1234/v1", model_id="vision"
+    )
+    del service.providers["custom"]
     response = service.generate_metadata_single(
         "uuid-x",
         _jpeg_bytes(),
         {
-            "provider": "axengine",
+            "provider": "custom",
             "model": "any",
             "generate_keywords": True,
             "generate_caption": False,
@@ -198,7 +190,7 @@ def test_generate_metadata_single_does_not_fallback_when_active_unavailable(serv
         },
     )
     assert response.success is False
-    assert "active metadata provider is unavailable: axengine" in response.error.lower()
+    assert "active metadata provider is unavailable: custom" in response.error.lower()
 
 
 def test_disabled_provider_returns_no_models_and_rejects_inference(service):
@@ -224,26 +216,22 @@ def test_disabled_provider_returns_no_models_and_rejects_inference(service):
 
 
 def test_model_discovery_only_queries_active_provider(service):
-    service.set_active_provider("lmstudio")
+    service.set_active_provider(
+        "custom", base_url="http://localhost:1234/v1", model_id="vision"
+    )
     service.get_available_models()
-    service.providers["lmstudio"].list_available_model_details.assert_called_once()
-    service.providers["ollama"].list_available_model_details.assert_not_called()
+    service.providers["custom"].list_available_model_details.assert_called_once()
+    service.providers["bundled"].list_available_model_details.assert_not_called()
 
 
 def test_generate_metadata_single_no_providers_available(mocker):
-    mocker.patch("services.metadata.LOCAL_CHAT_SERVERS", {})
-    # Make every provider class blow up so none register
-    for name in (
-        "OllamaProvider",
-        "LMStudioProvider",
-        "AXEngineProvider",
-    ):
-        mocker.patch(f"services.metadata.{name}", side_effect=RuntimeError("nope"))
-
+    mocker.patch(
+        "services.metadata.BundledVisionProvider", side_effect=RuntimeError("nope")
+    )
     from services.metadata import AnalysisService
 
     svc = AnalysisService(lazy_load=True)
-    svc.set_active_provider("ollama")
+    svc.set_active_provider("bundled")
     assert svc.providers == {}
 
     resp = svc.generate_metadata_single(
@@ -267,14 +255,14 @@ def test_generate_metadata_single_no_providers_available(mocker):
 
 def test_generate_metadata_single_provider_exception_caught(service, mocker):
     sleep = mocker.patch("time.sleep")
-    generate = service.providers["ollama"].generate_metadata
+    generate = service.providers["bundled"].generate_metadata
     generate.side_effect = [RuntimeError("transient"), RuntimeError("boom")]
 
     resp = service.generate_metadata_single(
         "uuid-x",
         _jpeg_bytes(),
         {
-            "provider": "ollama",
+            "provider": "bundled",
             "model": "any",
             "generate_keywords": True,
             "generate_caption": False,
@@ -294,14 +282,14 @@ def test_generate_metadata_single_provider_exception_caught(service, mocker):
 
 
 def test_canceled_metadata_job_never_calls_provider(service, mocker):
-    provider = service.providers["ollama"]
+    provider = service.providers["bundled"]
     mocker.patch("services.operations.is_cancel_requested", return_value=True)
 
     with pytest.raises(InterruptedError, match="canceled"):
         service._generate_metadata_batch(
             ["uuid-x"],
             [_jpeg_bytes()],
-            [{"job_id": "job-1", "provider": "ollama"}],
+            [{"job_id": "job-1", "provider": "bundled"}],
         )
 
     provider.generate_metadata.assert_not_called()
@@ -368,12 +356,12 @@ def test_canceling_queued_job_a_does_not_starve_job_b(service, mocker):
 
 
 def test_generate_metadata_single_refuses_missing_image(service):
-    provider = service.providers["ollama"]
+    provider = service.providers["bundled"]
 
     resp = service.generate_metadata_single(
         "uuid-x",
         None,
-        {"provider": "ollama"},
+        {"provider": "bundled"},
     )
 
     assert resp.success is False
@@ -402,7 +390,7 @@ def test_analyze_batch_with_list_options(service):
 
 
 def test_analyze_batch_never_clones_metadata_between_similar_images(service):
-    provider = service.providers["ollama"]
+    provider = service.providers["bundled"]
 
     def response_for(request):
         return MetadataGenerationResponse(
@@ -414,7 +402,7 @@ def test_analyze_batch_never_clones_metadata_between_similar_images(service):
 
     provider.generate_metadata.side_effect = response_for
     options = {
-        "provider": "ollama",
+        "provider": "bundled",
         "model": "vision-model",
         "generate_keywords": True,
         "generate_caption": True,

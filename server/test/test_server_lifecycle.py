@@ -658,8 +658,6 @@ def test_lightroom_monitor_never_unloads_or_waits_on_model_lock(mocker):
 
 def test_cleanup_errors_and_stalls_cannot_prevent_bounded_exit(mocker):
     mocker.patch("services.index.stop_index_queue", side_effect=RuntimeError("stuck"))
-    runtime = mocker.patch("services.axengine_runtime.get_axengine_runtime")
-    runtime.return_value.request_owned_stop.side_effect = RuntimeError("stuck")
     mocker.patch(
         "services.operations.list_active_jobs",
         side_effect=RuntimeError("stuck"),
@@ -737,25 +735,14 @@ def test_shutdown_deadline_exits_real_process_when_cleanup_stalls(tmp_path):
         operations = types.ModuleType("services.operations")
         operations.list_active_jobs = lambda *a, **k: []
         operations.recover_interrupted_jobs = lambda *a, **k: 0
-        axengine = types.ModuleType("services.axengine_runtime")
-
-
-        class _Runtime:
-            def request_owned_stop(self):
-                return None
-
-
-        axengine.get_axengine_runtime = lambda: _Runtime()
         services_pkg.chroma = chroma
         services_pkg.index = index
         services_pkg.operations = operations
-        services_pkg.axengine_runtime = axengine
         for name, module in (
             ("services", services_pkg),
             ("services.chroma", chroma),
             ("services.index", index),
             ("services.operations", operations),
-            ("services.axengine_runtime", axengine),
         ):
             sys.modules[name] = module
 

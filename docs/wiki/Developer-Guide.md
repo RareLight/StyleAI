@@ -19,6 +19,11 @@ does not require Conda or system Python. The venv references that local Python;
 keep both directories together and rerun the setup script after moving the
 checkout. Both are ignored by Git. Use `--no-dev` for runtime dependencies only.
 
+Building the pinned `llama-cpp-python` dependency from source requires a C++
+toolchain (Xcode Command Line Tools on macOS or Visual Studio C++ Build Tools
+on Windows). Frozen packages include the native libraries. The release smoke
+test loads both llama.cpp and mtmd with an empty offline cache.
+
 The checked-in `plugin/StyleAI.lrdevplugin` is the canonical deployed source.
 It registers normal photography workflows under **File → Plug-in Extras** and
 support/developer workflows under **Help → Plug-in Extras**. No toggle,
@@ -35,8 +40,7 @@ python scripts/package_lrc_plugin.py release
 ### Local metadata model benchmark
 
 **Help → Plug-in Extras → Developer: Benchmark Local LLM Tagging &
-Metadata...** compares vision models from the active local provider (Ollama,
-LM Studio, or AX Engine). Select photos before opening the dialog. StyleAI
+Metadata...** compares local models from the saved source. Select photos before opening the dialog. StyleAI
 creates a named collection under **StyleAI → Benchmarks** so you can revisit
 the same set without changing Lightroom’s active source.
 
@@ -44,8 +48,9 @@ the same set without changing Lightroom’s active source.
    each model up and whether to include thumbnails in the local HTML report.
 2. In **Metadata Output**, choose the fields, language, keyword hierarchy,
    and optional context. All four output fields start enabled.
-3. In **Prompt & Sampling**, review the shared prompt, temperature, and output
-   token limit. Check the call estimate and choose **Run Benchmark**.
+3. In **Prompt & Sampling**, review the shared prompt. Temperature and output
+   limits are editable for built-in models. Custom APIs use their own defaults.
+   Check the call estimate and choose **Run Benchmark**.
 
 Use 24–32 varied photos for a normal comparison; eight is adequate for a smoke
 test, while larger sets are better reserved for final long-run validation. The
@@ -70,13 +75,6 @@ decoding and any draft models. StyleAI uses ordinary inference without a
 pairing check, decoding override, or extra baseline run. Provider-reported
 token counters remain available in CSV and JSONL when supplied. Missing
 counters do not imply a particular decoding mode.
-
-Direct `mlx-vlm` fallback is intentionally not automatic. A future opt-in
-provider must be installed in StyleAI's managed environment rather than imported
-from LM Studio's private runtime, run under the same process-wide local-LLM and
-accelerator admission claim, use local model paths only, and isolate blocking
-generation in a terminable worker process. This avoids silently loading a second
-copy of a large model after LM Studio has already consumed accelerator memory.
 
 When the run ends, StyleAI reveals `report.html` in the catalog folder under
 
@@ -144,8 +142,8 @@ missing files, extra files, and mixed-version builds are visible immediately.
 - `server/src/routes` owns request validation and response serialization.
 - `server/src/services` owns durable jobs, admission, image processing,
   persistence, training, policy inference, recommendations, and evaluation.
-- `server/src/providers` contains only local Ollama and LM Studio metadata
-  adapters. Learned editing is LLM-free.
+- `server/src/providers` contains the built-in and custom vision adapters.
+  Learned editing is LLM-free.
 
 REST is fixed to `127.0.0.1:19819`. Responses use:
 
@@ -293,9 +291,25 @@ submission, releases cached image bytes, and prevents late results from
 changing canceled operation items. The process-wide watchdog remains reserved
 for service shutdown.
 
-Ollama uses loopback port 11434. LM Studio starts from loopback port 1234 and
-may be resolved through the SDK's local dynamic-port discovery. Remote/LAN
-hosts are rejected. Diagnostic image capture requires the explicit Capture
+The built-in provider runs llama.cpp inside the backend. `POST /models/preview`
+lists one source without changing the active provider. `POST /models/download`
+accepts only a curated key. `GET /models/download` reports progress. Verify the
+repository revision, file sizes, and both SHA-256 hashes in
+`services/vision_models.py` when changing the catalog. The runtime loads only
+on inference and releases its context on model change, provider switch or idle
+unload.
+
+The optional `custom` source accepts a loopback HTTP `base_url` and explicit
+`model_id`. The optional `api_key` is stored using LrPasswords, sent over
+loopback to activate or test the endpoint, and used as a Bearer token.
+Only **Test connection** and inference send requests to the custom server.
+The chat body contains only `model`, `messages` and `response_format`.
+`POST /models/test` builds a synthetic sample inside the service. The model
+key binds the normalized endpoint and exact ID to prevent queued work moving
+to a different endpoint. Only the original ID goes into the outgoing chat
+request. See [the endpoint contract](Help-Choosing-AI-Model#server-requirements).
+
+Diagnostic image capture requires the explicit Capture
 opt-in, is created lazily, and is bounded by group count and bytes.
 
 ## Editing-policy training

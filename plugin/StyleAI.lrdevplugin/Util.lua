@@ -631,34 +631,11 @@ function Util.copyLogfilesToDesktop(extraInfo)
 	progressScope:setPortionComplete(0.5, 1)
 	progressScope:setCaption(LOC("$$$/StyleAI/Util/FetchingServerLogs=Fetching server-side logs via API..."))
 
-	-- Use the new streaming method to download logs directly to disk, avoiding memory spikes
-	local prefix = ""
-
-	local logFiles = {
-		{ type = "backend", filename = "styleai-server.log" },
-		{ type = "ollama", filename = "ollama.log" },
-		{ type = "lmstudio", filename = "lmstudio.log" },
-	}
-
-	log:trace("Fetching server-side logs via streaming API...")
-	for i, logInfo in ipairs(logFiles) do
-		if progressScope:isCanceled() then
-			break
+	if not progressScope:isCanceled() then
+		local target = LrPathUtils.child(folder, "styleai-server.log")
+		if not SearchIndexAPI.downloadRawLog("backend", target) then
+			log:trace("Backend log not available or fetch failed")
 		end
-
-		local targetName = prefix .. logInfo.filename
-		local targetPath = LrPathUtils.child(folder, targetName)
-
-		progressScope:setCaption(LOC("$$$/StyleAI/Util/FetchingLog=Fetching ^1...", logInfo.filename))
-		local success = SearchIndexAPI.downloadRawLog(logInfo.type, targetPath)
-
-		if success then
-			log:trace("Successfully streamed log: " .. logInfo.filename)
-		else
-			log:trace("Log not available or fetch failed: " .. logInfo.filename)
-		end
-
-		progressScope:setPortionComplete(0.5 + (i / #logFiles) * 0.4, 1)
 	end
 
 	progressScope:setPortionComplete(1.0, 1)
@@ -669,19 +646,6 @@ function Util.copyLogfilesToDesktop(extraInfo)
 		LrShell.revealInShell(folder)
 	else
 		ErrorHandler.handleError(LOC("$$$/StyleAI/Util/LogfileCopyFailed=Logfile copy failed"), folder)
-	end
-end
-
-function Util.getOllamaLogfilePath()
-	local macPath = LrPathUtils.getStandardFilePath("home") .. "/.ollama/logs/server.log"
-	local winPath = LrPathUtils.getStandardFilePath("home") .. "\\AppData\\Local\\ollama\\server.log"
-
-	if MAC_ENV then
-		log:trace("Using macOS path for Ollama log: " .. macPath)
-		return macPath
-	else
-		log:trace("Using Windows path for Ollama log: " .. winPath)
-		return winPath
 	end
 end
 
@@ -1277,7 +1241,7 @@ end
 
 function Util.checkPluginHealth(options)
 	options = options or {}
-	local health = SearchIndexAPI.getDetailedHealth()
+	local health = SearchIndexAPI.getDetailedHealth(not options.requireProviders)
 	local report = {
 		healthy = true,
 		critical = false,
@@ -1301,7 +1265,7 @@ function Util.checkPluginHealth(options)
 	if not health.clip and (options.requireClip or prefs.useClip) then
 		report.healthy = false
 		table.insert(report.issues, {
-			title = LOC("$$$/StyleAI/Health/ClipMissing=The StyleAI vision model is missing."),
+			title = LOC("$$$/StyleAI/Health/ClipMissing=SigLIP2 is not ready."),
 			hint = LOC(
 				"$$$/StyleAI/Health/ClipMissingHint=Visual indexing, learned editing, and training recommendations require this model. You can download it in the Setup Wizard."
 			),
@@ -1309,18 +1273,16 @@ function Util.checkPluginHealth(options)
 		})
 	end
 
-	if not health[health.activeMetadataProvider] then
+	if options.requireProviders and not health[health.activeMetadataProvider] then
 		report.healthy = false
 		table.insert(report.issues, {
 			title = LOC("$$$/StyleAI/Health/LocalLlmMissing=No local LLM is configured for AI generation."),
 			hint = LOC(
-				"$$$/StyleAI/Health/LocalLlmMissingHint=Configure a local vision model to generate keywords and descriptions."
+				"$$$/StyleAI/Health/LocalLlmMissingHint=Choose a local model for keywords and descriptions."
 			),
-			critical = options.requireProviders == true,
+			critical = true,
 		})
-		if options.requireProviders then
-			report.critical = true
-		end
+		report.critical = true
 	end
 
 	return report

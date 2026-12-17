@@ -27,9 +27,10 @@ A backend started by hand from the command line instead keeps the idle fallback:
 it unloads idle SigLIP2 weights after 10 minutes and exits after 10 idle minutes
 only when no job, resource lease, or index queue work is live. An explicit
 source redeploy uses `scripts/server.sh stop` to cancel work and verify port
-release before replacing the plug-in. Plug-in Manager **Repair** stops the
-current service and relaunches it explicitly rather than relying on the job to
-respawn.
+release before replacing the plug-in. **Repair Background Service** joins
+an ongoing startup or starts the service if needed. After a quick Lightroom
+restart, the plug-in waits for a previous startup lock to expire before
+launching a replacement. The replacement then gets its full startup time.
 
 ## Work and resource coordination
 

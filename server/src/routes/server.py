@@ -5,7 +5,7 @@ import server_lifecycle
 import config
 from config import logger
 from services.metadata import METADATA_PROVIDER_LABELS, get_analysis_service
-from services import version as service_version
+from services import version as service_version, vision_models
 
 server_bp = Blueprint("server", __name__)
 
@@ -156,18 +156,28 @@ def rename_style():
         return jsonify({"error": str(e)}), 500
 
 
+def _model_settings(data, *, preview=False):
+    settings = {"base_url": data.get("base_url"), "model_id": data.get("model_id")}
+    if not preview and data.get("provider") == "custom" and "api_key" in data:
+        settings["api_key"] = data["api_key"]
+    if set(data) - settings.keys() - {"provider"}:
+        raise ValueError("Unexpected model settings")
+    return settings
+
+
 @server_bp.route("/models", methods=["GET", "POST"])
 def list_models():
     """Return vision models from the active local metadata provider."""
     data = request.get_json(silent=True) if request.method == "POST" else None
+    if data is not None and not isinstance(data, dict):
+        return jsonify(error="Expected JSON object"), 400
     requested_provider = (data or {}).get("provider")
-    ax_model_root = (data or {}).get("ax_model_root")
     logger.info("Models request received")
 
     try:
         service = get_analysis_service()
         if requested_provider is not None:
-            service.set_active_provider(requested_provider, ax_model_root=ax_model_root)
+            service.set_active_provider(requested_provider, **_model_settings(data))
         models = service.get_available_models()
         return jsonify(
             {
@@ -182,23 +192,74 @@ def list_models():
         return jsonify({"error": str(e)}), 500
 
 
+@server_bp.post("/models/preview")
+def preview_models():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("provider"), str):
+        return jsonify(error="provider is required"), 400
+    try:
+        items = get_analysis_service().preview_models(
+            data["provider"], **_model_settings(data, preview=True)
+        )
+        return jsonify(items=items)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        logger.error("Failed to inspect metadata runtime", exc_info=True)
+        return jsonify(error="Unable to inspect local runtime"), 503
+
+
+@server_bp.post("/models/test")
+def test_endpoint():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) - {"api_key"} != {
+        "base_url",
+        "model_id",
+    }:
+        return jsonify(error="Expected a base URL and model ID"), 400
+    try:
+        get_analysis_service().test_endpoint(**data)
+        return jsonify(success=True)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except RuntimeError as exc:
+        return jsonify(error=str(exc)), 502
+
+
+@server_bp.route("/models/download", methods=["GET", "POST"])
+def model_download():
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or set(data) != {"key"}:
+            return jsonify(error="Expected a bundled model key"), 400
+        try:
+            vision_models.start_download(data["key"])
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        except RuntimeError as exc:
+            return jsonify(error=str(exc)), 409
+    return jsonify(vision_models.download_status())
+
+
 @server_bp.route("/metadata/provider", methods=["GET", "POST"])
 def metadata_provider():
     """Read or set the single active local metadata API provider."""
     service = get_analysis_service()
+    model_key = None
     if request.method == "POST":
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or "provider" not in data:
             return jsonify({"error": "provider is required"}), 400
         try:
-            service.set_active_provider(
-                data["provider"], ax_model_root=data.get("ax_model_root")
+            model_key = service.set_active_provider(
+                data["provider"], **_model_settings(data)
             )
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
     return jsonify(
         {
             "active_provider": service.get_active_provider(),
+            "model_key": model_key,
             "supported_providers": sorted(METADATA_PROVIDER_LABELS),
             "provider_items": [
                 {"value": key, "title": label}
@@ -265,7 +326,7 @@ def diagnostic_captures():
 @server_bp.route("/logs", methods=["GET"])
 def get_logs():
     """
-    Returns backend logs and optionally local Ollama logs if accessible.
+    Returns StyleAI backend logs.
     """
     logger.debug("GET /logs request received")
     logs = {}
@@ -286,47 +347,6 @@ def get_logs():
             logger.error(f"Failed to read backend logs: {e}")
             logs["backend_error"] = str(e)
 
-    # 2. Try to find Ollama logs on the server's machine
-    ollama_log_paths = [
-        os.path.expanduser("~/.ollama/logs/server.log"),
-        "/root/.ollama/logs/server.log",
-        r"C:\Users\%USERNAME%\AppData\Local\ollama\server.log",
-    ]
-    logger.debug("Searching for Ollama logs...")
-    for p in ollama_log_paths:
-        p = os.path.expandvars(p)
-        if os.path.isfile(p):
-            try:
-                logger.debug(f"Found Ollama logs at: {p}")
-                with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - 512 * 1024))  # Last 512KB
-                    logs["ollama"] = f.read()
-                break
-            except Exception as e:
-                logger.warning(f"Failed to read Ollama log at {p}: {e}")
-
-    # 3. Try to find LM Studio logs
-    lmstudio_log_paths = [
-        os.path.expanduser("~/Library/Logs/LM Studio/main.log"),
-        r"%APPDATA%\LM Studio\logs\main.log",
-    ]
-    logger.debug("Searching for LM Studio logs...")
-    for p in lmstudio_log_paths:
-        p = os.path.expandvars(p)
-        if os.path.isfile(p):
-            try:
-                logger.debug(f"Found LM Studio logs at: {p}")
-                with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - 512 * 1024))
-                    logs["lmstudio"] = f.read()
-                break
-            except Exception as e:
-                logger.warning(f"Failed to read LM Studio log at {p}: {e}")
-
     logger.debug(f"Log fetch complete. Found: {list(logs.keys())}")
     return jsonify(logs)
 
@@ -334,34 +354,9 @@ def get_logs():
 @server_bp.route("/logs/raw/<log_type>", methods=["GET"])
 def get_raw_log(log_type):
     """
-    Returns the raw log file for the specified type (backend, ollama, lmstudio).
+    Returns the StyleAI backend log only.
     """
-    logger.debug(f"GET /logs/raw/{log_type} request received")
-
-    path = None
-    if log_type == "backend":
-        path = config.LOG_PATH
-    elif log_type == "ollama":
-        ollama_log_paths = [
-            os.path.expanduser("~/.ollama/logs/server.log"),
-            "/root/.ollama/logs/server.log",
-            r"C:\Users\%USERNAME%\AppData\Local\ollama\server.log",
-        ]
-        for p in ollama_log_paths:
-            p = os.path.expandvars(p)
-            if os.path.isfile(p):
-                path = p
-                break
-    elif log_type == "lmstudio":
-        lmstudio_log_paths = [
-            os.path.expanduser("~/Library/Logs/LM Studio/main.log"),
-            r"%APPDATA%\LM Studio\logs\main.log",
-        ]
-        for p in lmstudio_log_paths:
-            p = os.path.expandvars(p)
-            if os.path.isfile(p):
-                path = p
-                break
+    path = config.LOG_PATH if log_type == "backend" else None
 
     if path and os.path.isfile(path):
         return send_file(path, mimetype="text/plain")

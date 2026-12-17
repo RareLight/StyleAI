@@ -1,10 +1,10 @@
 # LLM Metadata Benchmark Implementation Checklist
 
-This checklist defines the developer-only benchmark used to compare local
-multimodal LLMs and quantization variants against one frozen Lightroom photo
-set. The benchmark measures performance and preserves exact normalized metadata
-outputs without writing generated metadata to Lightroom, Chroma, or learned
-editing state.
+> Historical implementation record. The named provider integrations and
+> proposed standalone server below have been superseded. StyleAI now runs
+> llama.cpp in process or uses one manually configured loopback API. See
+> [model setup](wiki/Help-Choosing-AI-Model.md) and the
+> [current benchmark protocol](wiki/Developer-Guide.md#local-metadata-model-benchmark).
 
 ## Product boundary and acceptance criteria
 

@@ -15,8 +15,10 @@ A label beginning with v must match the checked-in release version. Existing
 archives with the same label are replaced. Requires uv, Git, lua, luac, and
 free loopback port 19819.
 
-Use --version local-signed to select the single valid Apple Development
-identity in your macOS Keychain without setting a signing environment variable.
+Use --version local-signed for Apple Development signing. With multiple
+identities, select one in this checkout using its full SHA-1 fingerprint:
+  security find-identity -v -p codesigning
+  git config --local styleai.developmentIdentity FINGERPRINT
 Set STYLEAI_MACOS_CODESIGN_IDENTITY to a Keychain signing identity to sign
 the backend, including an Apple Development identity for local builds.
 For notarization, use a Developer ID Application identity and also set
@@ -51,9 +53,12 @@ NOTARY_ARGS=()
 SPEC_ARGS=()
 if [[ "$VERSION" == local-signed ]]; then
   if [[ -n "${STYLEAI_MACOS_CODESIGN_IDENTITY:-}" || -n "${STYLEAI_MACOS_NOTARY_PROFILE:-}" ]]; then
-    echo "local-signed selects Apple Development automatically; unset STYLEAI_MACOS_CODESIGN_IDENTITY and STYLEAI_MACOS_NOTARY_PROFILE, or use another label." >&2
+    echo "For local-signed, unset STYLEAI_MACOS_CODESIGN_IDENTITY and STYLEAI_MACOS_NOTARY_PROFILE. Use git config --local styleai.developmentIdentity to select a certificate." >&2
     exit 2
   fi
+  # This checkout's preference applies only to local development builds.
+  STYLEAI_MACOS_CODESIGN_IDENTITY=$(git config --local --default '' --get styleai.developmentIdentity)
+  export STYLEAI_MACOS_CODESIGN_IDENTITY
   SPEC_ARGS=(-- --local-sign)
 fi
 if [[ -n "${STYLEAI_MACOS_NOTARY_PROFILE:-}" ]]; then

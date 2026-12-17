@@ -164,7 +164,7 @@ local function append(id, model, hash, compliant)
         photo_id = id, provider = "local", model = model,
         proxy = {sha256 = hash, byte_count = 200},
         timing = {benchmark_item_total_ms = 1999.7, tokens_per_second = 8.36},
-        inference = {lmstudio_sdk_version = "fixture", total_draft_tokens = 4, accepted_draft_tokens = 3},
+        inference = {total_draft_tokens = 4, accepted_draft_tokens = 3},
         contract_metrics = {keyword_limit_compliant = compliant},
     }))
 end
@@ -213,12 +213,12 @@ assert(Report.finalize(report, "partial"))
     with (tmp_path / "comparison.csv").open(newline="") as stream:
         comparison = list(csv.DictReader(stream))
     assert comparison[-1]["failure_category"] == "invalid_response"
-    assert comparison[0]["lmstudio_sdk_version"] == "fixture"
+    assert "lmstudio_sdk_version" not in comparison[0]
     assert "draft_model_requested" not in comparison[0]
     with (tmp_path / "summary.csv").open(newline="") as stream:
         summaries = {row["model"]: row for row in csv.DictReader(stream)}
     first = summaries["first"]
-    assert first["lmstudio_sdk_version"] == "fixture"
+    assert "lmstudio_sdk_version" not in first
     assert summaries["second"]["failure_category"] == "invalid_response"
     assert "draft_model_requested" not in first
     assert float(first["draft_acceptance_rate"]) == 0.75

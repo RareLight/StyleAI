@@ -10,10 +10,9 @@ from providers.base import (
     MetadataGenerationRequest,
     MetadataGenerationResponse,
 )
-from providers.ollama import OllamaProvider
-from providers.lmstudio import LMStudioProvider
-from providers.local_chat import ExternalVisionProvider, LOCAL_CHAT_SERVERS
-from providers.axengine import AXEngineProvider
+from providers.bundled import BundledVisionProvider
+from . import vision_models
+from providers.local_chat import LocalChatProvider
 from config import logger, DEFAULT_METADATA_PROVIDER
 from PIL import Image
 import io
@@ -25,10 +24,8 @@ _inference_lock = threading.Lock()
 
 METADATA_PROVIDER_LABELS = {
     "disabled": "Disabled",
-    "ollama": "Ollama",
-    "lmstudio": "LM Studio",
-    "axengine": "AX Engine",
-    **{key: runtime.label for key, runtime in LOCAL_CHAT_SERVERS.items()},
+    "bundled": "StyleAI (llama.cpp)",
+    "custom": "Local OpenAI-compatible API",
 }
 SUPPORTED_METADATA_PROVIDERS = frozenset(METADATA_PROVIDER_LABELS)
 
@@ -36,7 +33,7 @@ SUPPORTED_METADATA_PROVIDERS = frozenset(METADATA_PROVIDER_LABELS)
 class AnalysisService:
     """
     Central service for managing metadata generation across multiple LLM providers.
-    Handles provider initialization, selection, and fallback logic.
+    Handles explicit model selection without automatic fallback.
     Uses lazy loading - providers are created but models loaded only on first use.
     """
 
@@ -56,114 +53,99 @@ class AnalysisService:
         self._initialize_providers()
 
     def _initialize_providers(self):
-        """
-        Initialize all configured providers with lazy loading.
-        Providers are created but heavy models are only loaded on first use.
-
-        Note: Ollama and LM Studio availability is NOT checked here - they will be
-        dynamically checked when listing models, allowing them to be started after server startup.
-        """
-        logger.info("Checking available LLM providers (lazy loading enabled)...")
-
-        # Ollama (local) - Always register, availability checked dynamically
         try:
-            ollama = OllamaProvider()
-            self.providers["ollama"] = ollama
-            if ollama.is_available():
-                self.provider_status["ollama"] = "available"
-                logger.info("[OK] Ollama provider available")
-            else:
-                self.provider_status["ollama"] = "registered"
-                logger.info(
-                    "[INFO] Ollama provider registered (server not running, can be started later)"
-                )
-        except Exception as e:
-            self.provider_status["ollama"] = "failed"
-            self.provider_errors["ollama"] = str(e)
-            logger.error(f"[FAIL] Failed to initialize Ollama provider: {e}")
-
-        # LM Studio (local) - Always register, availability checked dynamically
-        try:
-            lmstudio = LMStudioProvider()
-            self.providers["lmstudio"] = lmstudio
-            if lmstudio.is_available():
-                self.provider_status["lmstudio"] = "available"
-                logger.info("[OK] LM Studio provider initialized")
-            else:
-                self.provider_status["lmstudio"] = "registered"
-                logger.info(
-                    "[INFO] LM Studio provider registered (server not running, can be started later)"
-                )
-        except Exception as e:
-            self.provider_status["lmstudio"] = "failed"
-            self.provider_errors["lmstudio"] = str(e)
-            logger.error(f"[FAIL] Failed to initialize LM Studio provider: {e}")
-
-        # AX Engine (local) - Always register, availability checked dynamically
-        try:
-            axengine = AXEngineProvider()
-            self.providers["axengine"] = axengine
-            if axengine.is_available():
-                self.provider_status["axengine"] = "available"
-                logger.info("[OK] AX Engine provider available")
-            else:
-                self.provider_status["axengine"] = "registered"
-                logger.info("[INFO] AX Engine provider registered (server not running)")
-        except Exception as e:
-            self.provider_status["axengine"] = "failed"
-            self.provider_errors["axengine"] = str(e)
-            logger.error("[FAIL] Failed to initialize AX Engine provider: %s", e)
-
-        for name in LOCAL_CHAT_SERVERS:
-            self.providers[name] = ExternalVisionProvider(name)
-            self.provider_status[name] = "registered"
-
-        if not self.providers:
-            logger.error(
-                "[WARN] No LLM providers available! Metadata generation will not work."
-            )
-        else:
-            logger.info(
-                f"Metadata service ready with {len(self.providers)} provider(s): {', '.join(self.providers.keys())}"
-            )
+            self.providers["bundled"] = BundledVisionProvider()
+            self.provider_status["bundled"] = "registered"
+        except Exception as exc:
+            self.provider_status["bundled"] = "failed"
+            self.provider_errors["bundled"] = str(exc)
+            logger.error("Failed to initialize bundled runtime", exc_info=True)
 
     def get_available_providers(self) -> list[str]:
-        """Get list of available provider names"""
-        return list(self.providers.keys())
+        return list(self.providers)
 
     def set_active_provider(
-        self, provider: str, *, ax_model_root: str | None = None
-    ) -> str:
-        """Set the one provider permitted for model discovery and inference."""
+        self, provider: str, *, base_url=None, model_id=None, api_key=""
+    ) -> str | None:
+        """Activate valid settings and return the endpoint-bound custom model key."""
         normalized = str(provider or "").strip().lower()
         if normalized not in SUPPORTED_METADATA_PROVIDERS:
-            raise ValueError(
-                f"unsupported metadata provider: {normalized or '(empty)'}"
-            )
-        if normalized in LOCAL_CHAT_SERVERS:
-            ready = self.providers[normalized].is_available()
-            self.provider_status[normalized] = "available" if ready else "unavailable"
-        if normalized == "axengine":
-            ax_provider = self.providers.get("axengine")
-            configure = getattr(ax_provider, "configure_model_root", None)
-            if callable(configure):
-                configure(ax_model_root)
+            raise ValueError("Unsupported metadata provider")
+        custom = (
+            LocalChatProvider(base_url, model_id, api_key)
+            if normalized == "custom"
+            else None
+        )
         with self._provider_state_lock:
             previous = self._active_provider
+            if custom:
+                self.providers["custom"] = custom
+                self.provider_status["custom"] = "configured"
+            else:
+                self.providers.pop("custom", None)
+                self.provider_status.pop("custom", None)
             self._active_provider = normalized
-        if previous == "axengine" and normalized != "axengine":
-            try:
-                from services.axengine_runtime import get_axengine_runtime
+        if previous == "bundled" and normalized != previous:
+            self.unload_bundled()
+        return custom.key if custom else None
 
-                get_axengine_runtime().stop()
-            except Exception as exc:
-                logger.error(
-                    "Could not stop managed AX Engine while switching providers: %s",
-                    exc,
-                    exc_info=True,
-                )
-        logger.info("Active local metadata provider set to %s", normalized)
-        return normalized
+    def unload_bundled(self):
+        provider = self.providers.get("bundled")
+        if provider:
+            provider.unload()
+
+    def preview_models(self, name, *, base_url=None, model_id=None):
+        """Validate draft settings locally without activating or contacting the API."""
+        if name == "disabled":
+            return []
+        if name == "custom":
+            return LocalChatProvider(base_url, model_id).list_available_model_details()
+        if name != "bundled" or name not in self.providers:
+            raise ValueError("Unknown or unavailable metadata provider")
+        self.providers[name].check_runtime()
+        return vision_models.catalog()
+
+    @staticmethod
+    def test_endpoint(base_url, model_id, api_key=""):
+        """Exercise the image and structured-output contract with synthetic pixels."""
+        from . import operations
+
+        provider = LocalChatProvider(base_url, model_id, api_key)
+        provider.timeout = (3.0, 60.0)
+        buffer = io.BytesIO()
+        with Image.new("RGB", (128, 128), "red") as sample:
+            sample.save(buffer, format="JPEG")
+        probe = MetadataGenerationRequest(
+            image_data=buffer.getvalue(),
+            uuid="connection-test",
+            provider="custom",
+            model=provider.key,
+            generate_keywords=False,
+            generate_caption=True,
+            generate_title=False,
+            generate_alt_text=False,
+            language="English",
+            temperature=None,
+            max_tokens=None,
+            system_prompt="Return JSON with a caption string.",
+            user_prompt="Describe the color of the image in one word.",
+            submit_keywords=False,
+            submit_folder_names=False,
+            existing_keywords=None,
+        )
+        with operations.admission.acquire(
+            {
+                "accelerator": 1,
+                "llm": 1,
+                "cpu_prepare": 1,
+                "image_bytes": len(probe.image_data),
+            }
+        ):
+            response = provider.generate_metadata(probe)
+        if not response.success or not (response.caption or "").strip():
+            raise RuntimeError(response.error or "No test caption received")
+        if "red" not in (response.caption or "").lower().strip(" .!").split():
+            raise RuntimeError("The model did not identify the sample image color")
 
     def get_active_provider(self) -> str:
         with self._provider_state_lock:
@@ -434,8 +416,10 @@ class AnalysisService:
                 error="Image bytes are required for vision metadata generation",
             )
 
-        active_provider = self.get_active_provider()
-        provider = str(options.get("provider") or active_provider).strip().lower()
+        with self._provider_state_lock:
+            active_provider = self._active_provider
+            provider = str(options.get("provider") or active_provider).strip().lower()
+            selected_provider = self.providers.get(provider)
         if active_provider == "disabled":
             return MetadataGenerationResponse(
                 uuid=uuid,
@@ -451,14 +435,13 @@ class AnalysisService:
                     f"{active_provider}, request specified {provider or '(empty)'}"
                 ),
             )
-        if provider not in self.providers:
+        if selected_provider is None:
             if not self.providers:
                 error = "No LLM providers available"
             else:
                 error = f"Active metadata provider is unavailable: {provider}"
             return MetadataGenerationResponse(uuid=uuid, success=False, error=error)
 
-        selected_provider = self.providers[provider]
         logger.info("Generating metadata using %s", provider)
 
         request = MetadataGenerationRequest(
@@ -471,8 +454,8 @@ class AnalysisService:
             generate_title=options["generate_title"],
             generate_alt_text=options["generate_alt_text"],
             language=options["language"],
-            temperature=options["temperature"],
-            max_tokens=options.get("max_tokens"),
+            temperature=options["temperature"] if provider == "bundled" else None,
+            max_tokens=options.get("max_tokens") if provider == "bundled" else None,
             user_prompt=options.get("user_prompt"),
             submit_keywords=options["submit_keywords"],
             submit_folder_names=options["submit_folder_names"],
@@ -566,7 +549,9 @@ class AnalysisService:
                     result[provider_name] = []
                     continue
 
-                self.provider_status[provider_name] = "available"
+                self.provider_status[provider_name] = (
+                    "configured" if provider_name == "custom" else "available"
+                )
                 details = provider_instance.list_available_model_details()
                 if not isinstance(details, list):
                     details = []
@@ -581,8 +566,11 @@ class AnalysisService:
                     normalized["key"] = key
                     normalized["label"] = str(detail.get("label") or key)
                     normalized_details.append(normalized)
+                if not normalized_details:
+                    self.provider_status[provider_name] = "unavailable"
                 result[provider_name] = normalized_details
             except Exception as e:
+                self.provider_status[provider_name] = "unavailable"
                 logger.error(
                     f"Error listing models for provider {provider_name}: {e}",
                     exc_info=True,
@@ -594,13 +582,19 @@ class AnalysisService:
         """Return health status of LLM providers."""
         return {
             "active_metadata_provider": self.get_active_provider(),
-            "llm_providers": self.provider_status,
+            "llm_providers": dict(self.provider_status),
             "llm_errors": self.provider_errors,
         }
 
 
 # Global service instance
 _analysis_service: AnalysisService | None = None
+_service_lock = threading.Lock()
+
+
+def unload_bundled():
+    if _analysis_service is not None:
+        _analysis_service.unload_bundled()
 
 
 def get_analysis_service() -> AnalysisService:
@@ -608,6 +602,7 @@ def get_analysis_service() -> AnalysisService:
     Get or create the global analysis service instance.
     """
     global _analysis_service
-    if _analysis_service is None:
-        _analysis_service = AnalysisService()
+    with _service_lock:
+        if _analysis_service is None:
+            _analysis_service = AnalysisService()
     return _analysis_service

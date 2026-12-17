@@ -8,7 +8,10 @@ diagnostic report.
 ## Service is unreachable
 
 - Confirm no unrelated application owns loopback port 19819.
-- Use **Repair Background Service** when it appears.
+- For a packaged install, keep `StyleAI.lrplugin` and `styleai-server` together.
+  Lightroom starts the server automatically. Use **Repair Background Service**
+  if needed. After a quick restart, leave Lightroom open for a few minutes
+  while the previous startup lock expires and the service starts.
 - For source development, quit Lightroom and run
   `bash scripts/styleai-installer.sh redeploy`; this stops a recognized StyleAI
   backend, verifies port release, and atomically replaces the plug-in tree.
@@ -18,10 +21,10 @@ diagnostic report.
 Do not manually kill an unknown process on port 19819. The management script
 refuses to do so.
 
-## Vision model is missing or failed
+## SigLIP2 is missing or failed to load
 
 SigLIP2 is required for visual analysis, training, recommendations, and learned
-editing. Use **Configure Local Models...** or, in a source checkout, run:
+editing. Use **Manage Local Models…** or, in a source checkout, run:
 
 ```sh
 cd server
@@ -33,9 +36,21 @@ contain the service-side readiness state.
 
 ## Metadata model is unavailable or slow
 
-- Metadata generation requires a vision-capable Ollama or LM Studio model on
-  the same computer. Learned editing does not.
-- Ensure the provider is running and the model is loaded/listed.
+- In **Manage Local Models…**, choose **StyleAI · Built-in llama.cpp** and
+  check for an installed model. For interrupted downloads, check free space
+  and cache permissions, then retry. The model and image projector must both
+  match the [listed files](Help-Choosing-AI-Model).
+- For a custom API, check the port, base path and exact model ID, then click
+  **Test connection**. The endpoint must accept images and JSON Schema
+  without redirects. For HTTP 401 or 403, verify the key and model permissions.
+  Enter the raw key without the Bearer prefix. If you changed the URL,
+  enter the key again. **Configured** confirms the saved settings only.
+- If you cannot find the URL, Model ID or key fields, select **Local
+  OpenAI-compatible API (advanced)**. StyleAI does not retrieve a list
+  of models from the server. Copy the exact ID from your server.
+- If the server streams responses or cuts off captions, set non-streaming
+  responses and adjust output limits on the server. StyleAI leaves those
+  options out of requests, including connection tests and benchmarks.
 - If macOS swaps or Lightroom becomes unresponsive, choose a smaller model and
   leave processing load on Automatic. Local LLM requests are already serialized;
   launching overlapping metadata batches queues rather than multiplying model

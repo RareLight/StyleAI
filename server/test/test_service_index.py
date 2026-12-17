@@ -111,8 +111,8 @@ def offline_provider(mocker):
     mocker.patch.object(metadata.AnalysisService, "_initialize_providers")
     service = metadata.AnalysisService()
     provider = mocker.Mock()
-    service.providers["ollama"] = provider
-    service.set_active_provider("ollama")
+    service.providers["bundled"] = provider
+    service.set_active_provider("bundled")
     mocker.patch.object(metadata, "_analysis_service", service)
     provider.generate_metadata.side_effect = lambda request: MetadataGenerationResponse(
         uuid=request.uuid,
@@ -139,7 +139,7 @@ def test_exif_location_fallback_on_exception(mocker, offline_provider):
         side_effect=[location, ValueError("EXIF parse failure")],
     )
     options = _extract_options(
-        {"tasks": ["metadata"], "provider": "ollama", "model": "test"}
+        {"tasks": ["metadata"], "provider": "bundled", "model": "test"}
     )
     images = [(first, "a", "a.jpg", "lr-a"), (second, "b", "b.jpg", "lr-b")]
     assert process_image_task(images, options) == (2, 0, [], [])
@@ -217,7 +217,7 @@ def test_check_unprocessed_matches_actual_writes(
         id_key: requested_ids(ids),
         "tasks": tasks,
         "regenerate_metadata": False,
-        "provider": "ollama",
+        "provider": "bundled",
         "model": "test",
     }
     with app.test_client() as client:
@@ -287,7 +287,7 @@ class TestProcessImageTask(unittest.TestCase):
     def test_batch_canceled_by_watchdog(self, mock_cancel_event):
         mock_cancel_event.is_set.return_value = True
         triplets = [(b"data", "uuid-1", "test.jpg", "lr-1")]
-        options = {"provider": "ollama", "model": "qwen3-vl"}
+        options = {"provider": "bundled", "model": "qwen3-vl"}
         item_results = []
         success, failure, errors, warnings = process_image_task(
             triplets, options, item_results=item_results

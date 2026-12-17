@@ -15,9 +15,13 @@ StyleAI is a local-first Lightroom Classic plug-in with a Lua frontend and a
 Python 3.12+ Flask/Waitress service.
 
 - Bind REST only to `127.0.0.1:19819`. Do not add remote service URLs, cloud AI
-  providers, API keys, telemetry, or network egress for photos or metadata.
-- Generative metadata uses only open-weights models running locally through
-  Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop. Learned editing never depends on an LLM.
+  providers, telemetry, or network egress for photos or metadata.
+- Optional API keys are for the manually configured loopback endpoint only.
+  Use LrPasswords, keep keys out of logs, preferences and jobs, and leave
+  runtime parameters to the server. Vision models describe existing photos.
+- Generative metadata uses open-weights models through bundled llama.cpp or
+  a manually configured loopback-only OpenAI-compatible vision endpoint.
+  Never probe other apps or follow redirects. Learned editing never depends on an LLM.
 - One active Lightroom catalog owns one adjacent `styleai.db`. Because the path
   is `<catalog directory>/styleai.db`, each catalog must live in its own folder.
   A service process may bind to only that path, and backup database-marker

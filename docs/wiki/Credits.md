@@ -12,7 +12,7 @@ Core runtime projects include:
 - ChromaDB and SQLite
 - NumPy and scikit-learn
 - Pillow and psutil
-- Ollama and LM Studio Python SDKs
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and [llama-cpp-python](https://github.com/abetlen/llama-cpp-python)
 - JSON.lua by Jeffrey Friedl
 
 The locked, authoritative Python dependency versions are in

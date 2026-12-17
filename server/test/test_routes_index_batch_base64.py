@@ -73,7 +73,7 @@ def test_index_base64_batch_returns_envelope(client, mocker):
                 },
                 {"image": img_b64, "photo_id": "b", "filename": "b.jpg"},
             ],
-            "options": {"provider": "ollama", "model": "qwen3-vl"},
+            "options": {"provider": "bundled", "model": "qwen3-vl"},
         },
     )
     assert response.status_code == 200
@@ -117,7 +117,7 @@ def test_index_base64_batch_merges_options(client, mocker):
                 {"image": img_b64, "photo_id": "b", "filename": "b.jpg"},
             ],
             "options": {
-                "provider": "ollama",
+                "provider": "bundled",
                 "model": "qwen3-vl",
                 "tasks": ["metadata"],
             },
@@ -132,7 +132,7 @@ def test_index_base64_batch_merges_options(client, mocker):
 
     # Image A options
     assert per_image_options[0]["date_time_unix"] == 12345
-    assert per_image_options[0]["provider"] == "ollama"
+    assert per_image_options[0]["provider"] == "bundled"
     assert per_image_options[0]["compute_metadata"] is True
     assert per_image_options[0]["raw_filepath"] == "/catalog/a.raw"
     assert per_image_options[0]["camera_profile"] == "Adobe Landscape"
@@ -149,7 +149,7 @@ def test_index_base64_batch_merges_options(client, mocker):
 
     # Image B options
     assert per_image_options[1]["date_time_unix"] is None
-    assert per_image_options[1]["provider"] == "ollama"
+    assert per_image_options[1]["provider"] == "bundled"
     assert per_image_options[1]["compute_metadata"] is True
 
 

@@ -401,7 +401,6 @@ local function writeComparison(self)
 		"failure_stage",
 		"failure_category",
 		"failure_reason",
-		"lmstudio_sdk_version",
 		"load_context_length",
 		"draft_model_used",
 		"status",
@@ -454,7 +453,6 @@ local function writeComparison(self)
 			inference.failure_stage,
 			inference.failure_category,
 			inference.failure_reason,
-			inference.lmstudio_sdk_version,
 			(inference.load_config or {}).context_length,
 			inference.used_draft_model,
 			result.status,
@@ -518,7 +516,6 @@ local function summarize(self)
 				failureStage = nil,
 				failureCategory = nil,
 				failureReason = nil,
-				lmstudioSdkVersion = nil,
 				warmup_ms = nil,
 				warmup_status = nil,
 				contractCount = 0,
@@ -575,7 +572,6 @@ local function summarize(self)
 			group.inputTokens = group.inputTokens + (tonumber(result.input_tokens) or 0)
 			group.outputTokens = group.outputTokens + (tonumber(result.output_tokens) or 0)
 			group.visionInputPresent = mergeEvidence(group.visionInputPresent, inference.vision_input_present)
-			group.lmstudioSdkVersion = group.lmstudioSdkVersion or inference.lmstudio_sdk_version
 			if tonumber(inference.total_draft_tokens) and tonumber(inference.accepted_draft_tokens) then
 				group.totalDraftTokens = (group.totalDraftTokens or 0) + tonumber(inference.total_draft_tokens)
 				group.acceptedDraftTokens = (group.acceptedDraftTokens or 0) + tonumber(inference.accepted_draft_tokens)
@@ -608,7 +604,6 @@ local function summarize(self)
 			failure_stage = group.failureStage,
 			failure_category = group.failureCategory,
 			failure_reason = group.failureReason,
-			lmstudio_sdk_version = group.lmstudioSdkVersion,
 			success_count = group.success,
 			failure_count = group.failed,
 			attempted_count = group.success + group.failed,
@@ -670,7 +665,6 @@ local function writeSummary(self, summaries)
 		"failure_stage",
 		"failure_category",
 		"failure_reason",
-		"lmstudio_sdk_version",
 		"success_count",
 		"failure_count",
 		"attempted_count",

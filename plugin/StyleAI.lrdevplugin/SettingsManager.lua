@@ -47,7 +47,6 @@ function SettingsManager.initializeDefaults()
 		useGlobalPhotoId = true,
 		topLevelKeyword = Defaults.defaultTopLevelKeyword,
 		knownTopLevelKeywords = Defaults.defaultTopLevelKeywords,
-		axEngineModelRoot = "/Volumes/Thunderbolt/Models",
 	}
 
 	for key, defaultValue in pairs(defaultMap) do

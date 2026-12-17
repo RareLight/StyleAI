@@ -1,4 +1,5 @@
 local UIFactory = require("UIFactory")
+local LocalModels = require("LocalModels")
 
 PluginInfoDialogSections = {}
 
@@ -26,11 +27,6 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.keepChecksRunning = true
 	propertyTable.periodicalUpdateCheck = prefs.periodicalUpdateCheck == true
 	propertyTable.processingLoadMode = processingLoadMode(prefs.indexingPerformanceProfile)
-	propertyTable.metadataProviderItems = Defaults.metadataProviderItems
-	propertyTable.activeMetadataProvider = prefs.activeMetadataProvider or Defaults.defaultMetadataProvider
-	propertyTable.axEngineModelRoot = prefs.axEngineModelRoot or "/Volumes/Thunderbolt/Models"
-	propertyTable.metadataProviderStatus = LOC("$$$/StyleAI/common/Checking=Checking...")
-
 	propertyTable.captureLlmInputs = prefs.captureLlmInputs == true
 	propertyTable.captureLlmInputsPath = prefs.captureLlmInputsPath or ""
 	propertyTable.captureInfoText = LOC("$$$/StyleAI/Debug/NoCaptures=No diagnostic captures saved.")
@@ -154,7 +150,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 	propertyTable.serviceRepairStatus = ""
 
 	local function providerDisplayName(provider)
-		for _, item in ipairs(propertyTable.metadataProviderItems) do
+		for _, item in ipairs(Defaults.metadataProviderItems) do
 			if item.value == provider then
 				return item.title
 			end
@@ -162,58 +158,26 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 		return tostring(provider or "")
 	end
 
-	local function updateProviderItems(result)
-		if type(result) ~= "table" or type(result.provider_items) ~= "table" then
-			return
-		end
-		local items = {}
-		for _, item in ipairs(result.provider_items) do
-			if type(item.value) == "string" and type(item.title) == "string" then
-				local title = item.title
-				if item.value == "disabled" then
-					title = LOC("$$$/StyleAI/PluginInfo/ProviderDisabled=Disabled")
-				end
-				table.insert(items, { title = title, value = item.value })
-			end
-		end
-		if #items > 0 then
-			propertyTable.metadataProviderItems = items
-		end
-	end
-
-	local function syncMetadataProvider(provider)
-		propertyTable.metadataProviderStatus =
-			LOC("$$$/StyleAI/PluginInfo/ProviderApplying=Applying provider selection...")
+	local healthRevision = 0
+	local lastHealth, refreshingModels
+	local function updateHealth(periodic)
+		if periodic and refreshingModels then return end
+		local reuse = periodic == true and lastHealth and lastHealth.backend and healthRevision % 6 ~= 0
+		refreshingModels = not reuse
+		healthRevision = healthRevision + 1
+		local revision = healthRevision
 		LrTasks.startAsyncTask(function()
-			local ok, result = SearchIndexAPI.setActiveMetadataProvider(provider)
-			if ok then
-				updateProviderItems(result)
-				propertyTable.metadataProviderStatus = provider == "disabled"
-						and LOC("$$$/StyleAI/PluginInfo/ProviderOff=Local metadata generation is disabled.")
-					or LOC(
-						"$$$/StyleAI/PluginInfo/ProviderSelected=^1 is the active metadata API.",
-						providerDisplayName(provider)
-					)
-			else
-				updateProviderItems(SearchIndexAPI.getActiveMetadataProvider())
-				propertyTable.metadataProviderStatus = LOC(
-					"$$$/StyleAI/PluginInfo/ProviderApplyFailed=Could not activate ^1: ^2",
-					providerDisplayName(provider),
-					tostring(result)
-				)
+			local ok, health = LrTasks.pcall(SearchIndexAPI.getDetailedHealth, reuse)
+			health = ok and health or {}
+			if revision ~= healthRevision or not propertyTable.keepChecksRunning then
+				return
 			end
-		end)
-	end
-	propertyTable:addObserver("activeMetadataProvider", function(_, _, provider)
-		if provider then
-			syncMetadataProvider(provider)
-		end
-	end)
-	syncMetadataProvider(propertyTable.activeMetadataProvider)
-
-	local function updateHealth()
-		LrTasks.startAsyncTask(function()
-			local health = SearchIndexAPI.getDetailedHealth() or {}
+			refreshingModels = false
+			if reuse and health.activeMetadataProvider and health.activeMetadataProvider == lastHealth.activeMetadataProvider then
+				health[health.activeMetadataProvider] = lastHealth[health.activeMetadataProvider]
+				health.modelLabel = lastHealth.modelLabel
+			end
+			lastHealth = health
 			local status = "healthy"
 			local issues = {}
 			local color = { 0, 0.65, 0 }
@@ -225,16 +189,19 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 					"$$$/StyleAI/Health/ServiceUnavailable=Unavailable — local background service is not reachable."
 				)
 			propertyTable.visionStatusText = health.clip
-					and LOC("$$$/StyleAI/Health/VisionReady=Ready — vision model is installed.")
-				or LOC("$$$/StyleAI/Health/VisionUnavailable=Unavailable — vision model setup is required.")
-			local activeProvider = propertyTable.activeMetadataProvider
+					and LOC("$$$/StyleAI/Models/Ready=SigLIP2 · Installed")
+				or LOC("$$$/StyleAI/Models/Needed=SigLIP2 · Download required")
+			local activeProvider = prefs.activeMetadataProvider or Defaults.defaultMetadataProvider
 			local providerReady = activeProvider ~= "disabled" and health[activeProvider] == true
+			local unconfigured = activeProvider == "bundled" and not prefs.bundledModelKey and not providerReady
 			propertyTable.metadataStatusText = activeProvider == "disabled"
 					and LOC("$$$/StyleAI/Health/MetadataDisabled=Disabled — local metadata generation is off.")
+				or unconfigured and LOC("$$$/StyleAI/Models/NotSet=Optional · No model selected")
 				or (
 					providerReady
 						and LOC(
-							"$$$/StyleAI/Health/MetadataProviderReady=Ready — ^1 is available.",
+							"$$$/StyleAI/Models/Selected=^1 · ^2",
+							health.modelLabel,
 							providerDisplayName(activeProvider)
 						)
 					or LOC(
@@ -243,6 +210,9 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 					)
 				)
 
+			if activeProvider == "custom" and providerReady then
+				propertyTable.metadataStatusText = LOC("$$$/StyleAI/Models/CustomStatus=Local API configured · ^1", health.modelLabel)
+			end
 			if not health.backend then
 				status = "critical"
 				color = { 0.8, 0, 0 }
@@ -251,9 +221,9 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 			if not health.clip then
 				status = "critical"
 				color = { 0.8, 0, 0 }
-				table.insert(issues, LOC("$$$/StyleAI/Health/ClipMissing=Vision model is not ready."))
+				table.insert(issues, LOC("$$$/StyleAI/Health/ClipMissing=SigLIP2 is not ready."))
 			end
-			if activeProvider ~= "disabled" and not providerReady then
+			if activeProvider ~= "disabled" and not unconfigured and not providerReady then
 				if status ~= "critical" then
 					status = "warning"
 					color = { 0.1, 0.5, 0.8 }
@@ -312,7 +282,7 @@ function PluginInfoDialogSections.startDialog(propertyTable)
 				LrTasks.sleep(0.5)
 			end
 			if propertyTable.keepChecksRunning then
-				updateHealth()
+				updateHealth(true)
 			end
 		end
 	end)
@@ -365,53 +335,13 @@ function PluginInfoDialogSections.sectionsForTopOfDialog(f, propertyTable)
 					labelWidth = share("healthLabelWidth"),
 					title = bind("backendStatusText"),
 				}),
-				UIFactory.FormRow(f, {
-					label = LOC("$$$/StyleAI/PluginInfo/LocalMetadataApi=Local metadata API:"),
-					labelWidth = share("healthLabelWidth"),
-					f:popup_menu({
-						value = bind("activeMetadataProvider"),
-						items = bind("metadataProviderItems"),
-						width = 220,
-					}),
-				}),
-				UIFactory.HelpText(f, {
-					title = LOC(
-						"$$$/StyleAI/PluginInfo/LocalMetadataApiHelp=Choose one local API provider. Tagging and benchmark model lists will show models from this provider only."
-					),
-				}),
-				UIFactory.HelpText(f, { title = bind("metadataProviderStatus") }),
-				UIFactory.FormRow(f, {
-					visible = bind({
-						key = "activeMetadataProvider",
-						transform = function(value)
-							return value == "axengine"
-						end,
-					}),
-					label = LOC("$$$/StyleAI/PluginInfo/AxModelRoot=AX model folder:"),
-					labelWidth = share("healthLabelWidth"),
-					f:edit_field({
-						value = bind("axEngineModelRoot"),
-						width = 520,
-					}),
-				}),
-				UIFactory.HelpText(f, {
-					visible = bind({
-						key = "activeMetadataProvider",
-						transform = function(value)
-							return value == "axengine"
-						end,
-					}),
-					title = LOC(
-						"$$$/StyleAI/PluginInfo/AxModelRootHelp=StyleAI discovers AX-native MLX vision models in this folder and launches AX Engine only when a selected model is needed."
-					),
-				}),
 				UIFactory.StatusRow(f, {
-					label = LOC("$$$/StyleAI/Health/VisionLabel=Vision model:"),
+					label = LOC("$$$/StyleAI/Models/Visual=Search and editing"),
 					labelWidth = share("healthLabelWidth"),
 					title = bind("visionStatusText"),
 				}),
 				UIFactory.StatusRow(f, {
-					label = LOC("$$$/StyleAI/Health/MetadataLabel=Metadata model:"),
+					label = LOC("$$$/StyleAI/Models/Metadata=Photo metadata"),
 					labelWidth = share("healthLabelWidth"),
 					title = bind("metadataStatusText"),
 				}),
@@ -427,9 +357,9 @@ function PluginInfoDialogSections.sectionsForTopOfDialog(f, propertyTable)
 				}),
 				f:row({
 					f:push_button({
-						title = LOC("$$$/StyleAI/Health/ConfigureModels=Configure Local Models..."),
+						title = LOC("$$$/StyleAI/Models/Manage=Manage Local Models…"),
 						action = function()
-							OnboardingWizard.show(true)
+							LocalModels.show(propertyTable.refreshHealth)
 						end,
 					}),
 					f:push_button({
@@ -881,8 +811,6 @@ function PluginInfoDialogSections.endDialog(propertyTable)
 	prefs.periodicalUpdateCheck = propertyTable.periodicalUpdateCheck == true
 	prefs.captureLlmInputs = propertyTable.captureLlmInputs == true
 	prefs.captureLlmInputsPath = propertyTable.captureLlmInputsPath
-	prefs.activeMetadataProvider = propertyTable.activeMetadataProvider or Defaults.defaultMetadataProvider
-	prefs.axEngineModelRoot = propertyTable.axEngineModelRoot
 	propertyTable.keepChecksRunning = false
 end
 

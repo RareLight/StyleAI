@@ -134,6 +134,7 @@ end
 local function showDialog(ctx, selectedCount, models)
 	local f = LrView.osFactory()
 	local bind = LrView.bind
+	local custom = models[1].provider == "custom"
 	local props = LrBinding.makePropertyTable(ctx)
 	props.prompt = Defaults.defaultSystemInstruction
 	props.language = Defaults.defaultGenerateLanguage
@@ -214,7 +215,7 @@ local function showDialog(ctx, selectedCount, models)
 				f:column({
 					spacing = f:control_spacing(),
 					UIFactory.SettingsGroup(f, {
-						title = LOC("$$$/StyleAI/MetadataBenchmark/Models=Local Vision Models"),
+						title = LOC("$$$/StyleAI/MetadataBenchmark/Models=Local Models"),
 						f:scrolled_view({
 							width = 640,
 							height = math.min(205, math.max(80, #modelControls * 26)),
@@ -321,7 +322,9 @@ local function showDialog(ctx, selectedCount, models)
 						title = LOC("$$$/StyleAI/MetadataBenchmark/Prompt=Exact System Prompt"),
 						f:edit_field({ value = bind("prompt"), multiline = true, height_in_lines = 10, width = 640 }),
 					}),
-					UIFactory.FormRow(f, {
+					custom and UIFactory.HelpText(f, {
+						title = LOC("$$$/StyleAI/Models/ServerDefaults=Your local server controls sampling and output length."),
+					}) or UIFactory.FormRow(f, {
 						label = LOC("$$$/StyleAI/PluginInfoDialogSections/temperature=Temperature:"),
 						f:edit_field({
 							value = bind("temperature"),
@@ -331,7 +334,7 @@ local function showDialog(ctx, selectedCount, models)
 							max = 2,
 						}),
 					}),
-					UIFactory.FormRow(f, {
+					not custom and UIFactory.FormRow(f, {
 						label = LOC("$$$/StyleAI/MetadataBenchmark/MaxTokens=Maximum output tokens:"),
 						f:edit_field({
 							value = bind("maxTokens"),
@@ -340,7 +343,7 @@ local function showDialog(ctx, selectedCount, models)
 							min = 256,
 							max = 8192,
 						}),
-					}),
+					}) or nil,
 				}),
 			}),
 		}),
@@ -367,7 +370,7 @@ local function showDialog(ctx, selectedCount, models)
 	if #selectedModels == 0 then
 		LrDialogs.message(
 			LOC("$$$/StyleAI/MetadataBenchmark/NoModelsTitle=No Models Selected"),
-			LOC("$$$/StyleAI/MetadataBenchmark/NoModels=Select at least one local vision model."),
+			LOC("$$$/StyleAI/MetadataBenchmark/NoModels=Select at least one local model."),
 			"warning"
 		)
 		return nil
@@ -384,8 +387,8 @@ local function showDialog(ctx, selectedCount, models)
 		models = selectedModels,
 		prompt = props.prompt,
 		language = props.language,
-		temperature = tonumber(props.temperature) or Defaults.defaultTemperature,
-		maxTokens = math.floor(tonumber(props.maxTokens) or 2048),
+		temperature = not custom and (tonumber(props.temperature) or Defaults.defaultTemperature) or nil,
+		maxTokens = not custom and math.floor(tonumber(props.maxTokens) or 2048) or nil,
 		generateKeywords = props.generateKeywords,
 		generateTitle = props.generateTitle,
 		generateCaption = props.generateCaption,
@@ -551,8 +554,8 @@ local function requestOptions(options, model, operationId)
 		provider = model.provider,
 		model = model.model,
 		language = options.language,
-		temperature = tostring(options.temperature),
-		max_tokens = tostring(options.maxTokens),
+		temperature = options.temperature and tostring(options.temperature) or nil,
+		max_tokens = options.maxTokens and tostring(options.maxTokens) or nil,
 		generate_keywords = tostring(options.generateKeywords),
 		generate_title = tostring(options.generateTitle),
 		generate_caption = tostring(options.generateCaption),
@@ -613,7 +616,7 @@ function MetadataBenchmark.run(ctx)
 		LrDialogs.message(
 			LOC("$$$/StyleAI/MetadataBenchmark/NoModelsTitle=No Models Selected"),
 			LOC(
-				"$$$/StyleAI/MetadataBenchmark/Unavailable=No vision models are available from the active provider. Check the provider in Plug-in Manager."
+				"$$$/StyleAI/MetadataBenchmark/Unavailable=No local models are available. Check your settings in Plug-in Manager."
 			),
 			"warning"
 		)
@@ -721,8 +724,9 @@ function MetadataBenchmark.run(ctx)
 			},
 			warmup = options.warmup,
 			include_thumbnails = options.includeThumbnails,
-			sampling_overrides = { temperature = options.temperature, max_tokens = options.maxTokens },
-			inherited_sampling_parameters = { "top_k", "top_p", "min_p", "repeat_penalty" },
+			sampling_overrides = options.temperature and { temperature = options.temperature, max_tokens = options.maxTokens, top_p = 0.9 } or nil,
+			inherited_sampling_parameters = options.temperature and { "top_k", "min_p", "repeat_penalty" }
+				or { "temperature", "max_tokens", "top_k", "top_p", "min_p", "repeat_penalty" },
 			concurrency = 1,
 			proxy_max_dimension = 1024,
 			keyword_categories = options.useKeywordHierarchy and KeywordConfigProvider.getKeywordCategories() or {},

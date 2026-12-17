@@ -12,8 +12,8 @@
 StyleAI learns how a photographer edits, applies those decisions to new RAW or
 DNG photos, builds a local visual index, and can generate Lightroom metadata.
 Photo analysis, learned editing, and catalog storage run on the user's machine.
-Optional text generation uses an open-weights vision-language model running
-locally through Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop.
+An optional local model describes existing photos with captions, titles,
+alt text and keywords. It does not create images.
 
 StyleAI does not support cloud AI providers or remote backend servers. The
 service listens only on `127.0.0.1:19819`, and each Lightroom catalog owns one
@@ -36,8 +36,23 @@ Use **File → Plug-in Extras** in Lightroom Classic:
 - **Find More Training Examples...** creates Lightroom collections of
   high-confidence photos that improve policy coverage.
 
-Learned editing is mathematical and does not require a local language model.
-Metadata generation does.
+## Choose a local model
+
+Open **Plug-in Manager → StyleAI → Manage Local Models…**. SigLIP2 powers
+search and learned editing. Under **Photo metadata (optional)**, select
+one of three options and click **Save**.
+
+- **StyleAI · Built-in llama.cpp** runs Qwen2.5-VL 3B or 7B in StyleAI.
+  It reuses verified files in your Hugging Face cache. Download missing
+  files from the dialog.
+- **Local OpenAI-compatible API (advanced)** reveals the API base URL,
+  Model ID and optional API key. Your server must accept images and return
+  structured text. Your server controls sampling and output length.
+- **Disabled** turns off captions and other generated metadata. Search and
+  learned editing remain available.
+
+See [Choosing a Local Metadata Model](https://github.com/RareLight/StyleAI/wiki/Help-Choosing-AI-Model)
+for disk requirements, local server setup and connection testing.
 
 ## Install and start
 
@@ -46,9 +61,9 @@ Download the archive for Apple silicon macOS or Windows x64 from
 a permanent folder, and add `StyleAI.lrplugin` in Lightroom Classic's **File →
 Plug-in Manager**. Keep the adjacent `styleai-server` folder in place.
 
-Follow the [installation instructions](docs/INSTALL.md) for first-time setup,
+Follow the [installation instructions](https://github.com/RareLight/StyleAI/blob/main/docs/INSTALL.md) for first-time setup,
 unsigned builds, updates, and removal. Source developers should read the
-[Developer Guide](docs/wiki/Developer-Guide.md) and [contribution guide](CONTRIBUTING.md). To create an
+[Developer Guide](https://github.com/RareLight/StyleAI/blob/main/docs/wiki/Developer-Guide.md) and [contribution guide](https://github.com/RareLight/StyleAI/blob/main/CONTRIBUTING.md). To create an
 Apple silicon distribution locally, run `bash scripts/build-local-release.sh`;
 see the Developer Guide for prerequisites and release options.
 
@@ -61,7 +76,7 @@ see the Developer Guide for prerequisites and release options.
 - **Vision:** SigLIP2 through OpenCLIP/PyTorch.
 - **Storage:** isolated Chroma visual/training collections plus transactional
   SQLite policy, recommendation, operation, and edit-history state.
-- **Local metadata:** Ollama, LM Studio, AX Engine, llama.cpp, MLX-VLM, or Unsloth Desktop.
+- **Local metadata:** bundled llama.cpp or a loopback-only Chat Completions API.
 
 See [Architecture](https://github.com/RareLight/StyleAI/wiki/Architecture),
 [Privacy](https://github.com/RareLight/StyleAI/blob/main/PRIVACY.md), and the

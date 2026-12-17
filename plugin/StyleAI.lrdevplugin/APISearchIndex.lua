@@ -1003,7 +1003,7 @@ function SearchIndexAPI.analyzeAndIndexPhotoBase64(photoId, jpegData, filename, 
 		provider = options.provider,
 		model = options.model,
 		language = options.language or (prefs and prefs.generateLanguage) or "English",
-		temperature = tostring(options.temperature or (prefs and prefs.temperature) or 0.2),
+		temperature = options.provider ~= "custom" and tostring(options.temperature or (prefs and prefs.temperature) or 0.2) or nil,
 		replace_ss = tostring(options.replace_ss or false),
 		generate_keywords = tostring(options.generate_keywords or false),
 		generate_caption = tostring(options.generate_caption or false),
@@ -1249,7 +1249,7 @@ function SearchIndexAPI.generateMetadataSingle(photoId, base64Image, filename, o
 		provider = options.provider,
 		model = options.model,
 		language = options.language or (prefs and prefs.generateLanguage) or "English",
-		temperature = tostring(options.temperature or (prefs and prefs.temperature) or 0.2),
+		temperature = options.provider ~= "custom" and tostring(options.temperature or (prefs and prefs.temperature) or 0.2) or nil,
 		replace_ss = tostring(options.replace_ss or false),
 		generate_keywords = tostring(options.generate_keywords or false),
 		generate_caption = tostring(options.generate_caption or false),
@@ -1311,7 +1311,7 @@ function SearchIndexAPI.generateMetadataBatch(items, options)
 		provider = options.provider,
 		model = options.model,
 		language = options.language or (prefs and prefs.generateLanguage) or "English",
-		temperature = tostring(options.temperature or (prefs and prefs.temperature) or 0.2),
+		temperature = options.provider ~= "custom" and tostring(options.temperature or (prefs and prefs.temperature) or 0.2) or nil,
 		replace_ss = tostring(options.replace_ss or false),
 		generate_keywords = tostring(options.generate_keywords or false),
 		generate_caption = tostring(options.generate_caption or false),
@@ -1451,7 +1451,7 @@ function SearchIndexAPI.analyzeAndIndexPhotosBatch(batch, globalOptions)
 		provider = globalOptions.provider,
 		model = globalOptions.model,
 		language = globalOptions.language or (prefs and prefs.generateLanguage) or "English",
-		temperature = tostring(globalOptions.temperature or (prefs and prefs.temperature) or 0.2),
+		temperature = globalOptions.provider ~= "custom" and tostring(globalOptions.temperature or (prefs and prefs.temperature) or 0.2) or nil,
 		replace_ss = tostring(globalOptions.replace_ss or false),
 		generate_keywords = tostring(globalOptions.generate_keywords or false),
 		generate_caption = tostring(globalOptions.generate_caption or false),
@@ -1591,10 +1591,9 @@ function SearchIndexAPI.analyzeAndIndexPhoto(photoId, filepath, options)
 	end
 
 	table.insert(mimeChunks, { name = "language", value = options.language or prefs.generateLanguage or "English" })
-	table.insert(
-		mimeChunks,
-		{ name = "temperature", value = tostring(options.temperature or prefs.temperature or 0.2) }
-	)
+	if options.provider ~= "custom" then
+		table.insert(mimeChunks, { name = "temperature", value = tostring(options.temperature or prefs.temperature or 0.2) })
+	end
 	table.insert(mimeChunks, { name = "replace_ss", value = tostring(options.replace_ss or false) })
 
 	-- Metadata generation options
@@ -3553,7 +3552,8 @@ function SearchIndexAPI.startServer(opts)
 	local dbPath = LrPathUtils.child(catalogDir, "styleai.db")
 	local attempt = serverStartAttempt
 	if attempt then
-		while not attempt.done and LrDate.currentTime() < deadline do
+		-- Repair can join a startup that is still waiting on a prior session's lock.
+		while not attempt.done and LrDate.currentTime() < math.max(deadline, attempt.deadline) do
 			LrTasks.sleep(0.25)
 		end
 		if attempt.done and attempt.dbPath == dbPath then
@@ -3563,7 +3563,7 @@ function SearchIndexAPI.startServer(opts)
 	end
 
 	local lockPath = LrPathUtils.child(catalogDir, SERVER_LOCK_FILENAME)
-	attempt = { dbPath = dbPath }
+	attempt = { dbPath = dbPath, deadline = deadline }
 	serverStartAttempt = attempt
 
 	local locked
@@ -3571,7 +3571,10 @@ function SearchIndexAPI.startServer(opts)
 		locked = acquireStartLock(lockPath, lockStaleSeconds)
 		if locked == false then
 			log:trace("Backend start lock is active; waiting for catalog service")
-			while locked == false and LrDate.currentTime() < deadline do
+			-- Lightroom can exit before releasing the lock. Allow it to expire
+			-- even when its lifetime exceeds the new server's readiness timeout.
+			attempt.deadline = LrDate.currentTime() + lockStaleSeconds
+			while locked == false and LrDate.currentTime() < attempt.deadline do
 				if SearchIndexAPI.pingServer() and checkCatalogService(dbPath) then
 					return true
 				end
@@ -3745,7 +3748,7 @@ function SearchIndexAPI.startServer(opts)
 			end
 		end
 
-		local launchDeadline = LrDate.currentTime() + readyTimeoutSeconds
+		attempt.deadline = LrDate.currentTime() + readyTimeoutSeconds
 		log:trace("Trying to start search index server with command: " .. tostring(startServerCmd))
 		local exitCode = LrTasks.execute(startServerCmd)
 		log:trace("Search index server start command exit code: " .. tostring(exitCode))
@@ -3753,7 +3756,7 @@ function SearchIndexAPI.startServer(opts)
 			return false
 		end
 
-		while LrDate.currentTime() < launchDeadline do
+		while LrDate.currentTime() < attempt.deadline do
 			if SearchIndexAPI.pingServer() then
 				log:trace("Search index server is running")
 				return checkCatalogService(dbPath)
@@ -4126,23 +4129,45 @@ function SearchIndexAPI.getMissingPhotosFromIndex(taskOptions, lookupProgressSco
 	return true, photosToProcess
 end
 
----
--- Retrieves available vision models from the active local metadata provider.
--- @return table|nil Response with provider arrays of { key, label, ... } descriptors.
-function SearchIndexAPI.getModels()
-	local url = getBaseUrl() .. ENDPOINTS.MODELS
-	local result = _request("POST", url, {
-		provider = (prefs and prefs.activeMetadataProvider) or "ollama",
-		ax_model_root = prefs and prefs.axEngineModelRoot or nil,
-	})
-	return result
+local function modelSettings(provider, baseUrl, modelId, apiKey)
+	local settings = { provider = provider }
+	if provider == "custom" then
+		settings.base_url = baseUrl or prefs.customBaseUrl
+		settings.model_id = modelId or prefs.customModelId
+		if apiKey and apiKey ~= "" then settings.api_key = apiKey end
+	end
+	return settings
 end
 
-function SearchIndexAPI.setActiveMetadataProvider(provider)
-	local result, err = _request("POST", getBaseUrl() .. ENDPOINTS.METADATA_PROVIDER, {
-		provider = provider,
-		ax_model_root = prefs and prefs.axEngineModelRoot or nil,
-	}, 15)
+-- Reapply the saved selection after a backend restart. No external discovery.
+function SearchIndexAPI.getModels()
+	local provider = (prefs and prefs.activeMetadataProvider) or Defaults.defaultMetadataProvider
+	local key, err
+	if provider == "custom" then
+		key, err = require("LocalApiKey").read()
+		if err then return nil, err end
+	end
+	return _request("POST", getBaseUrl() .. ENDPOINTS.MODELS, modelSettings(provider, nil, nil, key))
+end
+
+function SearchIndexAPI.previewModels(provider)
+	return _request("POST", getBaseUrl() .. ENDPOINTS.MODELS .. "/preview", modelSettings(provider), 120)
+end
+
+function SearchIndexAPI.testLocalEndpoint(baseUrl, modelId, apiKey)
+	return _request("POST", getBaseUrl() .. ENDPOINTS.MODELS .. "/test", {
+		base_url = baseUrl, model_id = modelId, api_key = apiKey ~= "" and apiKey or nil,
+	}, 75)
+end
+
+function SearchIndexAPI.modelDownload(key)
+	return _request(key and "POST" or "GET", getBaseUrl() .. ENDPOINTS.MODELS .. "/download",
+		key and { key = key } or nil, 15)
+end
+
+function SearchIndexAPI.setActiveMetadataProvider(provider, baseUrl, modelId, apiKey)
+	local result, err = _request("POST", getBaseUrl() .. ENDPOINTS.METADATA_PROVIDER,
+		modelSettings(provider, baseUrl, modelId, apiKey), 75)
 	if err then
 		return false, err
 	end
@@ -4155,7 +4180,7 @@ end
 
 ---
 -- Normalizes enriched model discovery descriptors into UI choices.
--- The title is display-only; model always retains the exact provider API key.
+-- Keep the backend selection key separate from the display label.
 -- @return table Array of { provider, model, key, title, details } choices.
 local function normalizeModelChoices(response)
 	local choices = {}
@@ -4212,7 +4237,7 @@ end
 ---
 -- Downloads a raw log file from the server directly to a local path on disk.
 -- Bypasses JSON parsing to avoid memory exhaustion for large logs.
--- @param logType string 'backend', 'ollama', or 'lmstudio'
+-- @param logType string 'backend'
 -- @param targetPath string local file path to save to
 -- @return boolean success
 function SearchIndexAPI.downloadRawLog(logType, targetPath)
@@ -4361,7 +4386,7 @@ function SearchIndexAPI.startClipDownload()
 	end
 
 	local progress = LrProgressScope({
-		title = LOC("$$$/StyleAI/ClipDownload/ProgressTitle=Downloading StyleAI vision model"),
+		title = LOC("$$$/StyleAI/ClipDownload/ProgressTitle=Downloading SigLIP2"),
 	})
 	while not progress:isCanceled() do
 		local status, problem = _request("GET", getBaseUrl() .. ENDPOINTS.STATUS_CLIP_DOWNLOAD)
@@ -4426,7 +4451,7 @@ function SearchIndexAPI.checkServerHealth()
 		-- 1. Check CLIP model
 		if res.clip_model == "failed" then
 			ErrorHandler.handleError(
-				LOC("$$$/StyleAI/Health/ClipFailed=StyleAI vision model failed to load."),
+				LOC("$$$/StyleAI/Health/ClipFailed=SigLIP2 failed to load."),
 				res.clip_error or "Unknown error loading CLIP model."
 			)
 		end
@@ -4541,35 +4566,27 @@ function SearchIndexAPI.getStartupFailureHint(diag)
 	)
 end
 
-function SearchIndexAPI.getDetailedHealth()
+function SearchIndexAPI.getDetailedHealth(skipModels)
 	local health = {
 		backend = SearchIndexAPI.pingServer() == true,
 		clip = SearchIndexAPI.isClipReady() == true,
-		ollama = false,
-		lmstudio = false,
-		axengine = false,
-		activeMetadataProvider = (prefs and prefs.activeMetadataProvider) or "ollama",
+		bundled = false,
+		custom = false,
+		activeMetadataProvider = (prefs and prefs.activeMetadataProvider) or Defaults.defaultMetadataProvider,
 	}
 
-	local _, ollamaHeaders = LrHttp.get("http://127.0.0.1:11434/api/tags", nil, 0.5)
-	local ollamaStatus = (type(ollamaHeaders) == "number") and ollamaHeaders
-		or (type(ollamaHeaders) == "table" and ollamaHeaders.status)
-	if ollamaStatus == 200 then
-		health.ollama = true
-	end
-
-	-- Use backend provider health for dynamic local-provider discovery.
-	if health.backend then
-		local bHealth = SearchIndexAPI.getBackendHealth()
-		if bHealth and bHealth.llm_providers then
-			for provider, status in pairs(bHealth.llm_providers) do
-				if status == "available" then
-					health[provider] = true
-				end
+	-- A reachable server may have no vision models. Inspect only the saved
+	-- source and keep the provider used by running jobs unchanged.
+	local provider = health.activeMetadataProvider
+	if health.backend and not skipModels and provider ~= "disabled" then
+		local result = SearchIndexAPI.previewModels(provider)
+		local key = prefs[provider .. "ModelKey"] or prefs.modelKey
+		for _, item in ipairs(result and result.items or {}) do
+			if item.installed ~= false and (not key or key == provider .. "::" .. item.key) then
+				health[provider] = true
+				health.modelLabel = item.label or item.key
+				break
 			end
-		end
-		if bHealth and bHealth.active_metadata_provider then
-			health.activeMetadataProvider = bHealth.active_metadata_provider
 		end
 	end
 

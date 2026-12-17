@@ -1,53 +1,83 @@
 # Choosing a Local Metadata Model
 
-The model selector in **Prepare Photos → Metadata Settings** lists models from
-the selected local runtime running on the same computer. These models generate text
-metadata only; they do not train or apply learned edits.
+Open **Plug-in Manager → StyleAI → Manage Local Models…**. SigLIP2 powers
+search and learned editing. The optional local model describes existing
+photos in text. It returns captions, titles, alt text and keywords. It never
+creates or edits images. Select one of the three radio buttons under
+**Photo metadata (optional)**. Choose **Disabled** to turn off image description.
 
-Choose the runtime under **Plug-in Manager → StyleAI → Local metadata API**.
-For the runtimes listed below, start the server on the Lightroom computer before
-opening the model selector. Use a locally installed instruction-following vision model.
+## Built-in llama.cpp
 
-| Runtime | Local setup | Models offered |
-| --- | --- | --- |
-| llama.cpp | Run `llama-server -m MODEL.gguf --mmproj PROJECTOR.gguf --host 127.0.0.1 --port 8080` with matching local model and projector files. | Models reporting image input, including older single-model servers reporting vision in `/props`. |
-| MLX-VLM (Apple Silicon) | Run `mlx_vlm.server --model /path/to/local/vision-model --host 127.0.0.1 --port 8081`. Use a version whose `/v1/models` includes the `loaded` field. | Loaded models. When the catalog omits modalities, select a model you have verified accepts images. |
-| Unsloth Desktop (Unsloth Studio) | Start Studio on `127.0.0.1:8888`. In **Settings → API Keys → Keyless API access**, enable **Chat and inference** on the loopback listener. Load a local vision model in Studio. | Loaded local models reporting image input and text output, or the active GGUF model when Studio confirms vision support through `/props`. |
+Choose **StyleAI · Built-in llama.cpp**. Start with 3B if memory is limited.
+Both choices run in the StyleAI service without another app or server port.
 
-If the Unsloth model list is empty, check the API access setting, confirm that Studio is listening on port 8888, and load a vision GGUF with its matching projector. Studio versions that omit model modalities must expose the active model ID and vision capability through `/props`. StyleAI excludes text models, unloaded models, aliases and external connections.
+| Model | Total disk space including projector |
+| --- | --- |
+| [Qwen2.5-VL 3B Instruct](https://huggingface.co/unsloth/Qwen2.5-VL-3B-Instruct-GGUF/tree/20ce64893974f3faa729fe3dbdd70f8cabc2523c) | 3.27 GB |
+| [Qwen2.5-VL 7B Instruct](https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/tree/68bb8bc4b7df5289c143aaec0ab477a7d4051aab) | 6.04 GB |
 
-For a Lightroom check, select two visually different photos in a test catalog,
-open **Prepare Photos → Metadata Settings**, select the model and request keywords
-and a caption. Verify that each result describes its own photo. Repeat for each runtime.
+1. Choose a default model. **Installed** means StyleAI found and verified both
+   the Q4_K_M GGUF and its matching `mmproj-F16.gguf` in the Hugging Face Hub
+   cache. The first check can take time while reading the files.
+2. If prompted, click **Download**. The button shows the missing amount.
+   Keep Lightroom open. Closing the dialog leaves the download running.
+3. Click **Save** once installed. **Prepare Photos → Metadata Settings** and
+   the metadata benchmark list installed models from the saved source.
+   **Cancel** keeps your previous selection and leaves cached files in place.
 
-LM Studio entries include provider-reported parameter size, quantization,
-runtime format, and publisher when its native local model API exposes them. The
-exact model key remains the value sent to LM Studio. If the richer native API
-is unavailable, StyleAI falls back to the SDK catalog and displays the identity
-details available there; this does not affect inference. Safetensors-backed LM
-Studio models are labeled **MLX**, matching LM Studio's common GGUF/MLX
-distribution terminology.
+StyleAI uses the service's Hugging Face Hub cache, normally
+`~/.cache/huggingface/hub`. Set `HF_HUB_CACHE` or `HF_HOME` in the service
+environment before startup to use a custom location. The same files in other
+revisions of the listed repositories can be reused when SHA-256 hashes match.
+Different quantizations, other projector variants and private app libraries
+are outside this catalog. StyleAI leaves shared cache cleanup to the user.
 
-Choose a vision-capable, instruction-following model that fits comfortably in
-available VRAM or unified memory. A model that triggers swap usually has worse
-end-to-end throughput than a smaller model. Compare candidates on a fixed,
-representative photo set using:
+## Local OpenAI-compatible API (advanced)
 
-- primary-subject and species/object accuracy;
-- unsupported-detail and background-noise rate;
-- keyword specificity and duplication;
-- title, caption, and alt-text usefulness;
-- structured-response reliability;
-- cold-start latency, per-photo latency, and peak memory.
+Use this option for a model you run on the same computer as Lightroom.
+You manage the server and model. StyleAI does not start other apps, search
+ports or request a model list. After an upgrade, previous app-specific
+selections become **Disabled**. Choose a source explicitly to resume tagging.
 
-Start with a current 4B-class quantized vision model on modest hardware and an
-8B–12B-class model only when measured memory headroom is comfortable. Model
-names and quantizations change frequently, so use the provider's current vision
-model catalog rather than treating a hard-coded name as a compatibility list.
+1. Start a trusted local server with an open-weights model that accepts
+   images. Verify that it processes photos locally and keeps requests on
+   this computer.
+2. In **Manage Local Models…**, select **Local OpenAI-compatible API (advanced)**
+   to reveal the connection fields. Enter the **API base URL**, for example
+   `http://127.0.0.1:8080/v1`. Replace the port with your server’s port.
+3. In **Model ID**, enter the exact model name your server expects. Include any
+   required namespace, variant or quantization suffix.
+4. If the server requires authentication, enter its **API key** without the
+   `Bearer` prefix. Otherwise leave the field blank. Changing the URL clears
+   this field so you can enter the key for the new endpoint.
+5. Optionally click **Test connection**. StyleAI sends a red square and a fixed
+   prompt asking for its color. The test uses no catalog image or metadata.
+6. Click **Save**. The saved ID is the custom choice for Prepare Photos and
+   the metadata benchmark. **Configured** means the settings are valid locally.
+   Saving does not require the server to be running. **Cancel** keeps the
+   previous settings.
 
-On Apple Silicon, compare LM Studio MLX and Ollama/GGUF variants on the actual
-machine. The fastest runtime is not always the best metadata producer, and
-local LLM requests are intentionally serialized to avoid GPU context switching
-and unified-memory thrashing.
+Lightroom encrypts the key on Save. To remove a saved key, clear the field
+and save. Switching modes keeps the saved key for the same URL.
 
-See [Ollama Setup](Help-Ollama-Setup) and [LM Studio Setup](Help-LM-Studio-Setup).
+Your server controls sampling, context and output length for captioning,
+connection tests and benchmarks. StyleAI sends only the model ID, messages
+(including the image and instructions) and the required JSON response schema.
+
+### Server requirements
+
+Use HTTP with an explicit port and `127.0.0.1`, `localhost` or `[::1]`.
+StyleAI resolves `localhost` to IPv4 loopback. Port 19819 belongs to StyleAI.
+Remote and LAN hosts, credentials in URLs, query strings, fragments and
+redirects are unsupported. If supplied, the key is sent in the
+`Authorization: Bearer` header.
+
+StyleAI posts to `/chat/completions` under the base path. With no path it
+uses `/v1`. The server must default to non-streaming chat and accept a JPEG data URL in
+an `image_url` content part, and `response_format` with `type: json_schema`.
+The response must contain JSON text in `choices[0].message.content`.
+
+For connection errors, see [Troubleshooting](Troubleshooting#metadata-model-is-unavailable-or-slow).
+A successful color test does not guarantee reliable output for more complex
+keyword schemas. Try two distinct photos in a disposable catalog and verify
+each caption describes its own image.

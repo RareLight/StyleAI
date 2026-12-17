@@ -25,7 +25,8 @@ The package labels copy the same canonical plug-in.
 ## Implementation rules
 
 - Keep the service loopback-only and catalog-local. Do not add cloud providers,
-  remote hosts, API keys, telemetry, or cross-catalog routing.
+  remote hosts, telemetry, or cross-catalog routing. Keep optional local API
+  keys in Lightroom encrypted storage and out of logs and job data.
 - Put HTTP parsing in `server/src/routes`, business logic in `services`, and
   local metadata runtime integration in `providers`.
 - Surface user errors in Lightroom through `ErrorHandler`; log Python

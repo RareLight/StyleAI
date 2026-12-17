@@ -1,6 +1,6 @@
 # StyleAI Privacy and Data Handling
 
-**Last updated:** December 12, 2026
+**Last updated:** December 17, 2026
 
 StyleAI is local-first. Photos, previews, catalog metadata, embeddings, learned
 editing policies, recommendations, and edit history are processed and stored on
@@ -10,15 +10,24 @@ the same computer as Lightroom Classic.
 
 - The StyleAI service listens only on `127.0.0.1:19819`.
 - Visual analysis and learned editing use local SigLIP2/PyTorch inference.
-- Optional metadata generation connects only to Ollama, LM Studio, AX Engine,
-  llama.cpp, MLX-VLM, or Unsloth Desktop on
-  loopback. StyleAI has no cloud AI provider or API-key support.
+- Metadata generation runs in the service with bundled llama.cpp or through
+  a manually configured OpenAI-compatible API on the same computer. StyleAI
+  does not discover other applications or follow inference redirects.
+  **Test connection** sends a synthetic sample and a fixed prompt. Only use
+  a server that keeps all processing local.
+- The optional local API key is encrypted by Lightroom using OS services.
+  The plug-in passes it to the local StyleAI backend for configuration or a
+  connection test. The backend keeps it in memory for the selected endpoint
+  and uses Bearer authentication. Clear the key field and save to remove it.
+  Switching to built-in or disabled keeps the encrypted key for later use.
 - StyleAI contains no analytics, usage telemetry, or advertising trackers.
 
 StyleAI can access the internet for software update checks, user-initiated
-downloads, external documentation, and initial model downloads. Those requests
-do not include catalog photos or photo metadata. Local model hosts are
-separate applications with their own configuration and policies.
+downloads, external documentation, and initial model downloads. The bundled
+runtime checks the Hugging Face cache offline. Choosing Download requests
+public model weights and a vision projector from Hugging Face without a user token.
+These requests exclude catalog photos and photo metadata. StyleAI cannot
+control how a user-managed server handles data it receives.
 
 ## Stored data
 
@@ -28,12 +37,14 @@ folder.
 
 | Data | Location | Retention |
 | --- | --- | --- |
+| Optional local API key | Lightroom encrypted password store | Until cleared or replaced in the API settings |
+| Bundled model weights and projectors | Shared Hugging Face cache | Until removed by the user |
 | Visual and training embeddings | Catalog-local ChromaDB | Until removed or the database is deleted |
 | Training examples, policies, recommendations, jobs, and edit history | Catalog-local SQLite/artifact files | Until removed or the database is deleted |
 | Temporary previews | Local temporary/cache storage | Bounded to the operation/cache lifecycle |
 | Plug-in and service logs | Local log/catalog folders | Bounded rotation where supported |
 | Local LLM benchmark reports | Catalog-local `styleai.db/evaluation_reports` | Until removed with their report folder or database |
-| Diagnostic image captures | User-selected local folder | Only when Debug and capture are both enabled; bounded retention |
+| Diagnostic image captures | User-selected local folder | Explicitly enabled in Diagnostics, with bounded retention |
 
 Validated StyleAI backups contain the catalog-local StyleAI database and its
 manifest. They do not contain the Lightroom catalog, original photos, or
@@ -61,9 +72,9 @@ omit the previews. The manifest, CSV and JSONL files contain no image bytes.
 ## Debugging and user control
 
 Diagnostic reports remain local for inspection before the user shares them.
-Debug image capture is off by default and requires two explicit controls. Such
-captures can contain photo pixels and metadata; enable them only while
-troubleshooting and clear them afterward.
+Diagnostic image capture is off by default. **Capture LLM image inputs for
+troubleshooting** can save photo pixels and metadata locally. Enable it only
+while troubleshooting and clear the captures afterward.
 
 Users can reveal, back up, restore, clean, or delete StyleAI data through the
 Plug-in Manager and Styles & Training workflows. The live process cannot switch
